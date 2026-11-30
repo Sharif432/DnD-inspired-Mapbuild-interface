@@ -1,0 +1,6 @@
+{
+  "name": "Bastion Grid — Tactical D&D Encounter Designer",
+  "description": "Top-down chessboard and checkers tactical encounter map designer with modular terrain and VTT-ready PNG/SVG export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

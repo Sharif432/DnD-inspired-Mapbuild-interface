@@ -907,7 +907,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 )
               ) : (
                 <p className="text-[11px] text-[#94A3B8] leading-relaxed">
-                  Upstash Redis is not configured in this runtime yet (<code>UPSTASH_REDIS_REST_URL</code> / <code>UPSTASH_REDIS_REST_TOKEN</code>). Data is stored in this browser only.
+                  Upstash Redis is not configured in this runtime yet (<code>KV_REST_API_URL</code> / <code>KV_REST_API_TOKEN</code> or <code>UPSTASH_REDIS_REST_*</code>). Data is stored in this browser only.
                 </p>
               )}
             </div>

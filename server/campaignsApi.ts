@@ -670,7 +670,8 @@ export async function handleCampaignPlayer(
       return;
     }
     const snapshot = await redisGetJson<Record<string, unknown>>(
-      wsPlayerSnapshotKey(wsId, campaignId)
+      wsPlayerSnapshotKey(wsId, campaignId),
+      { readOnly: true }
     );
     if (!snapshot) {
       res.status(404).json({ error: 'Player map not published yet' });

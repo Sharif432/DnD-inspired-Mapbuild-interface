@@ -43,12 +43,13 @@ export function getStorageName(): string {
   if (raw && /^[a-z0-9][a-z0-9_-]{1,31}$/.test(raw)) {
     return raw;
   }
-  return 'bastion-grid';
+  return 'dnd-storage_upstash';
 }
 
 export function getUpstashCredentials(): {
   baseUrl: string | null;
   token: string | null;
+  readOnlyToken: string | null;
 } {
   const url = (
     process.env.UPSTASH_REDIS_REST_URL?.trim() ||
@@ -59,11 +60,13 @@ export function getUpstashCredentials(): {
     process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
     process.env.KV_REST_API_TOKEN?.trim() ||
     '';
+  const readOnlyToken =
+    process.env.KV_REST_API_READ_ONLY_TOKEN?.trim() || token;
 
   if (!url || !token || !/^https?:\/\//i.test(url)) {
-    return { baseUrl: null, token: null };
+    return { baseUrl: null, token: null, readOnlyToken: null };
   }
-  return { baseUrl: url, token };
+  return { baseUrl: url, token, readOnlyToken };
 }
 
 export function isUpstashConfigured(): boolean {
@@ -120,18 +123,20 @@ export function createOpaqueSessionToken(): string {
 }
 
 async function upstashCommand<T = unknown>(
-  args: Array<string | number>
+  args: Array<string | number>,
+  options?: { readOnly?: boolean }
 ): Promise<T> {
-  const { baseUrl, token } = getUpstashCredentials();
+  const { baseUrl, token, readOnlyToken } = getUpstashCredentials();
+  const activeToken = options?.readOnly ? readOnlyToken : token;
 
-  if (!baseUrl || !token) {
+  if (!baseUrl || !activeToken) {
     throw new Error('Upstash Redis credentials are not configured.');
   }
 
   const res = await fetch(baseUrl, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${activeToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(args),
@@ -148,8 +153,11 @@ async function upstashCommand<T = unknown>(
   return data.result as T;
 }
 
-export async function redisGetJson<T>(key: string): Promise<T | null> {
-  const raw = await upstashCommand<string | null>(['GET', key]);
+export async function redisGetJson<T>(
+  key: string,
+  options?: { readOnly?: boolean }
+): Promise<T | null> {
+  const raw = await upstashCommand<string | null>(['GET', key], options);
   if (!raw) return null;
   if (typeof raw === 'string') {
     return JSON.parse(raw) as T;

@@ -205,7 +205,7 @@ export default function App() {
   });
   const [storageBackend, setStorageBackend] =
     useState<StorageBackendMode>('local-storage');
-  const [storageName, setStorageName] = useState<string>('bastion-grid');
+  const [storageName, setStorageName] = useState<string>('dnd-storage_upstash');
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState<boolean>(false);

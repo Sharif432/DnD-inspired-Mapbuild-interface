@@ -89,7 +89,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
 
         {!upstashConfigured && (
           <div className="p-3 rounded-lg bg-[#10141C] border border-amber-500/40 text-xs text-amber-200 leading-relaxed">
-            Upstash Redis environment variables (<code>UPSTASH_REDIS_REST_URL</code> and <code>UPSTASH_REDIS_REST_TOKEN</code>) are not configured on this server yet, so saves stay in local browser storage.
+            Upstash Redis environment variables (<code>KV_REST_API_URL</code> / <code>KV_REST_API_TOKEN</code> or <code>UPSTASH_REDIS_REST_*</code>) are not configured on this server yet, so saves stay in local browser storage.
           </div>
         )}
 

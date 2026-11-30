@@ -76,13 +76,13 @@ You can rename any piece or object in three ways:
 
 ### Storage & Sync Architecture (Option 2 · DM Workspace + Method 1 Keyed Namespace)
 Every DM table group uses a **Workspace Code** (plus optional passcode) backed by a 30-day **Upstash Redis session** (`<STORAGE_NAME>:session:<tokenHash>` + `HttpOnly` cookie), so opening the app on any computer restores your exact campaigns, active map, and DM unlock state:
-- **Upstash Redis Keys** (scoped under `STORAGE_NAME`, default `bastion-grid`, when `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` or Vercel `KV_REST_API_*` are set):
-  - `bastion-grid:session:<sha256(token)>` — 30-day Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
-  - `bastion-grid:ws:<workspaceId>:meta` — workspace label, optional salted `scrypt` passcode hash, and last active campaign/map
-  - `bastion-grid:ws:<workspaceId>:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
-  - `bastion-grid:ws:<workspaceId>:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
-  - `bastion-grid:ws:<workspaceId>:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&w=<workspaceId>&c=<campaignId>`)
-  - `bastion-grid:ws:<workspaceId>:campaign:<campaignId>:auth` — optional salted `scrypt` DM password hash per campaign
+- **Upstash Redis Keys** (scoped under `STORAGE_NAME="DnD-storage_upstash"` → `dnd-storage_upstash`, when `KV_REST_API_URL` & `KV_REST_API_TOKEN` or `UPSTASH_REDIS_REST_*` are set):
+  - `dnd-storage_upstash:session:<sha256(token)>` — 30-day Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
+  - `dnd-storage_upstash:ws:<workspaceId>:meta` — workspace label, optional salted `scrypt` passcode hash, and last active campaign/map
+  - `dnd-storage_upstash:ws:<workspaceId>:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
+  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
+  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&w=<workspaceId>&c=<campaignId>`, read via `KV_REST_API_READ_ONLY_TOKEN` when present)
+  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:auth` — optional salted `scrypt` DM password hash per campaign
 - **Local Keyed Fallback & Migration**: When Upstash Redis environment variables are not configured, Bastion Grid stores campaigns in browser `localStorage`. Once Upstash is configured, use **Upload Local Browser Maps** in the **Campaign** tab to migrate local maps into your cloud workspace.
 - **Low-Latency Refresh**:
   - Same-browser tabs use a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) for sub-millisecond updates.
@@ -130,10 +130,12 @@ Open the **VTT Export** tab (or click **Export VTT PNG** in the top bar):
    ```
 3. **Deploy to Vercel**:
    - Connect your GitHub repository in [Vercel](https://vercel.com/new) (or run `npx vercel --prod`).
-   - Add Environment Variables in Vercel **Project Settings → Environment Variables**:
-     - `STORAGE_NAME` (`bastion-grid` by default — official Upstash Redis storage key prefix)
-     - `UPSTASH_REDIS_REST_URL` (or `KV_REST_API_URL`)
-     - `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_TOKEN`)
+   - Connect the Vercel Upstash store (**`DnD-storage_upstash`**) or add Environment Variables in Vercel **Project Settings → Environment Variables** (matching `.env.local` / `vercel env pull`):
+     - `STORAGE_NAME` (`DnD-storage_upstash` — official Upstash Redis storage key namespace)
+     - `KV_REST_API_URL` (or `UPSTASH_REDIS_REST_URL`)
+     - `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_TOKEN`)
+     - `KV_REST_API_READ_ONLY_TOKEN` (optional read-only token used by public Player View `GET` polls)
+     - `KV_URL` / `REDIS_URL` (standard Vercel Upstash TCP vars, kept in `.env` / `.env.local` structure if needed)
      - `DM_SESSION_SECRET` (any random 32+ character string used to sign DM session tokens)
    - Vercel automatically builds Vite (`npm run build` → `dist`), serves serverless routes under `/api/campaigns/*`, and applies `vercel.json`.
 

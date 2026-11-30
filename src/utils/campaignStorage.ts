@@ -410,7 +410,7 @@ export async function checkStorageBackend(): Promise<{
       return {
         upstashConfigured: false,
         storage: 'local-storage',
-        storageName: 'bastion-grid',
+        storageName: 'dnd-storage_upstash',
       };
     }
     const data = (await res.json()) as {
@@ -421,7 +421,7 @@ export async function checkStorageBackend(): Promise<{
     const storageName =
       typeof data.storageName === 'string' && data.storageName.trim()
         ? data.storageName.trim()
-        : 'bastion-grid';
+        : 'dnd-storage_upstash';
     return {
       upstashConfigured,
       storage: upstashConfigured ? 'upstash-redis' : 'local-storage',
@@ -431,7 +431,7 @@ export async function checkStorageBackend(): Promise<{
     return {
       upstashConfigured: false,
       storage: 'local-storage',
-      storageName: 'bastion-grid',
+      storageName: 'dnd-storage_upstash',
     };
   }
 }

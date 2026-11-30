@@ -1,19 +1,42 @@
 import {
   CampaignData,
+  CampaignSummary,
   EncounterState,
   PlayerSnapshot,
+  StorageBackendMode,
 } from '../types/map';
 import { computeVisibleSquares } from './fogOfWar';
 
-export const DM_CAMPAIGN_STORAGE_KEY = 'bastion-grid-dm-campaign-v1';
-export const PLAYER_SNAPSHOT_STORAGE_KEY = 'bastion-grid-player-snapshot-v1';
+export const LEGACY_DM_CAMPAIGN_STORAGE_KEY = 'bastion-grid-dm-campaign-v1';
+export const LEGACY_PLAYER_SNAPSHOT_STORAGE_KEY = 'bastion-grid-player-snapshot-v1';
+
+export const CAMPAIGN_INDEX_STORAGE_KEY = 'bastion-grid-campaigns-index-v1';
+export const ACTIVE_CAMPAIGN_ID_STORAGE_KEY = 'bastion-grid-active-campaign-v1';
+
+export function localDmCampaignKey(campaignId: string): string {
+  return `bastion-grid-campaign:${campaignId}:dm`;
+}
+
+export function localPlayerSnapshotKey(campaignId: string): string {
+  return `bastion-grid-campaign:${campaignId}:player`;
+}
+
 const SYNC_CHANNEL_NAME = 'bastion-grid-campaign-sync';
 
 let persistentChannel: BroadcastChannel | null = null;
-let dmSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let playerSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let dmLocalSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let playerLocalSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let dmRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let playerRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
 let pendingDmCampaign: CampaignData | null = null;
-let pendingPlayerSnapshot: PlayerSnapshot | null = null;
+let pendingPlayerSnapshot: { campaignId: string; snapshot: PlayerSnapshot } | null = null;
+let pendingRemoteDm: { campaign: CampaignData; token?: string | null } | null = null;
+let pendingRemotePlayer: {
+  campaignId: string;
+  snapshot: PlayerSnapshot;
+  token?: string | null;
+} | null = null;
 
 function getSyncChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -33,7 +56,6 @@ export function sanitizeEncounterForPlayer(
 ): EncounterState {
   return {
     ...encounter,
-    // Strip hidden traps/objects and sanitize combatant secrets (HP/AC/notes on enemies)
     objects: encounter.objects
       .filter((o) => !o.hiddenFromPlayers)
       .map((o) => ({
@@ -51,7 +73,6 @@ export function sanitizeEncounterForPlayer(
         auraFt: 0,
       };
     }),
-    // Only preserve explored squares that are visible or remembered
     exploredSquares: encounter.fog.rememberExplored
       ? encounter.exploredSquares
       : Object.fromEntries(Array.from(visibleSet).map((k) => [k, true])),
@@ -59,6 +80,7 @@ export function sanitizeEncounterForPlayer(
 }
 
 export function buildPlayerSnapshot(
+  campaignId: string,
   campaignName: string,
   encounter: EncounterState,
   precomputedVisible?: Set<string>
@@ -66,6 +88,7 @@ export function buildPlayerSnapshot(
   const visibleSet = precomputedVisible ?? computeVisibleSquares(encounter);
   const sanitizedMap = sanitizeEncounterForPlayer(encounter, visibleSet);
   return {
+    campaignId,
     campaignName,
     updatedAt: new Date().toISOString(),
     map: sanitizedMap,
@@ -73,45 +96,144 @@ export function buildPlayerSnapshot(
   };
 }
 
-export function saveDmCampaign(campaign: CampaignData, immediate = false): void {
-  pendingDmCampaign = campaign;
-  if (dmSaveTimer) {
-    clearTimeout(dmSaveTimer);
-    dmSaveTimer = null;
-  }
-
-  const writeNow = () => {
-    if (!pendingDmCampaign) return;
-    try {
-      localStorage.setItem(
-        DM_CAMPAIGN_STORAGE_KEY,
-        JSON.stringify(pendingDmCampaign)
-      );
-      pendingDmCampaign = null;
-    } catch {
-      // Ignore quota failures
-    }
+export function toCampaignSummary(campaign: CampaignData): CampaignSummary {
+  return {
+    id: campaign.id,
+    name: campaign.name,
+    updatedAt: campaign.updatedAt,
+    mapCount: campaign.maps.length,
   };
+}
 
-  if (immediate) {
-    writeNow();
-  } else {
-    dmSaveTimer = setTimeout(writeNow, 120);
+function readLocalCampaignIndex(): CampaignSummary[] {
+  try {
+    const raw = localStorage.getItem(CAMPAIGN_INDEX_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as CampaignSummary[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
 }
 
-export function loadDmCampaign(): CampaignData | null {
+function writeLocalCampaignIndex(list: CampaignSummary[]): void {
   try {
-    const raw = localStorage.getItem(DM_CAMPAIGN_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CampaignData;
-    if (
-      parsed &&
-      Array.isArray(parsed.maps) &&
-      parsed.maps.length > 0 &&
-      typeof parsed.activeMapId === 'string'
-    ) {
-      return parsed;
+    localStorage.setItem(CAMPAIGN_INDEX_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function upsertLocalCampaignIndex(summary: CampaignSummary): CampaignSummary[] {
+  const current = readLocalCampaignIndex();
+  const next = [summary, ...current.filter((item) => item.id !== summary.id)].slice(
+    0,
+    100
+  );
+  writeLocalCampaignIndex(next);
+  return next;
+}
+
+export function getActiveCampaignIdLocal(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_CAMPAIGN_ID_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveCampaignIdLocal(campaignId: string): void {
+  try {
+    localStorage.setItem(ACTIVE_CAMPAIGN_ID_STORAGE_KEY, campaignId);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadLocalCampaignIndex(): CampaignSummary[] {
+  const list = readLocalCampaignIndex();
+  if (list.length > 0) return list;
+
+  // Migrate legacy single-campaign key into Method 1 keyed storage
+  try {
+    const legacyRaw = localStorage.getItem(LEGACY_DM_CAMPAIGN_STORAGE_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as CampaignData;
+      if (legacy?.id && Array.isArray(legacy.maps) && legacy.maps.length > 0) {
+        localStorage.setItem(localDmCampaignKey(legacy.id), JSON.stringify(legacy));
+        const summary = toCampaignSummary(legacy);
+        writeLocalCampaignIndex([summary]);
+        setActiveCampaignIdLocal(legacy.id);
+        return [summary];
+      }
+    }
+  } catch {
+    // Ignore migration errors
+  }
+  return [];
+}
+
+function writeDmLocalNow(campaign: CampaignData): void {
+  try {
+    localStorage.setItem(localDmCampaignKey(campaign.id), JSON.stringify(campaign));
+    upsertLocalCampaignIndex(toCampaignSummary(campaign));
+    setActiveCampaignIdLocal(campaign.id);
+  } catch {
+    // Ignore quota failures
+  }
+}
+
+export function saveDmCampaign(campaign: CampaignData, immediate = false): void {
+  pendingDmCampaign = campaign;
+  if (dmLocalSaveTimer) {
+    clearTimeout(dmLocalSaveTimer);
+    dmLocalSaveTimer = null;
+  }
+
+  if (immediate) {
+    writeDmLocalNow(campaign);
+    pendingDmCampaign = null;
+  } else {
+    dmLocalSaveTimer = setTimeout(() => {
+      if (!pendingDmCampaign) return;
+      writeDmLocalNow(pendingDmCampaign);
+      pendingDmCampaign = null;
+    }, 120);
+  }
+}
+
+export function loadDmCampaign(campaignId?: string): CampaignData | null {
+  try {
+    const targetId =
+      campaignId ?? getActiveCampaignIdLocal() ?? loadLocalCampaignIndex()[0]?.id;
+    if (targetId) {
+      const raw = localStorage.getItem(localDmCampaignKey(targetId));
+      if (raw) {
+        const parsed = JSON.parse(raw) as CampaignData;
+        if (
+          parsed &&
+          Array.isArray(parsed.maps) &&
+          parsed.maps.length > 0 &&
+          typeof parsed.activeMapId === 'string'
+        ) {
+          return parsed;
+        }
+      }
+    }
+
+    const legacyRaw = localStorage.getItem(LEGACY_DM_CAMPAIGN_STORAGE_KEY);
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw) as CampaignData;
+      if (
+        parsed &&
+        Array.isArray(parsed.maps) &&
+        parsed.maps.length > 0 &&
+        typeof parsed.activeMapId === 'string' &&
+        (!campaignId || parsed.id === campaignId)
+      ) {
+        writeDmLocalNow(parsed);
+        return parsed;
+      }
     }
   } catch {
     // Fallback cleanly
@@ -119,31 +241,53 @@ export function loadDmCampaign(): CampaignData | null {
   return null;
 }
 
+export function deleteLocalCampaign(campaignId: string): CampaignSummary[] {
+  try {
+    localStorage.removeItem(localDmCampaignKey(campaignId));
+    localStorage.removeItem(localPlayerSnapshotKey(campaignId));
+  } catch {
+    // Ignore
+  }
+  const next = readLocalCampaignIndex().filter((item) => item.id !== campaignId);
+  writeLocalCampaignIndex(next);
+  return next;
+}
+
 export function publishPlayerSnapshot(
+  campaignId: string,
   snapshot: PlayerSnapshot,
   immediatePersist = false
 ): void {
-  // 1. Sub-millisecond cross-tab sync via persistent BroadcastChannel (structured clone)
+  const scopedSnapshot: PlayerSnapshot = {
+    ...snapshot,
+    campaignId,
+  };
+
+  // 1. Sub-millisecond cross-tab sync via persistent BroadcastChannel
   try {
     const ch = getSyncChannel();
-    ch?.postMessage({ type: 'PLAYER_SNAPSHOT', payload: snapshot });
+    ch?.postMessage({
+      type: 'PLAYER_SNAPSHOT',
+      campaignId,
+      payload: scopedSnapshot,
+    });
   } catch {
     // Ignore BroadcastChannel errors
   }
 
-  // 2. Debounced localStorage write so rapid drags/paints never block UI thread
-  pendingPlayerSnapshot = snapshot;
-  if (playerSaveTimer) {
-    clearTimeout(playerSaveTimer);
-    playerSaveTimer = null;
+  // 2. Debounced keyed localStorage write
+  pendingPlayerSnapshot = { campaignId, snapshot: scopedSnapshot };
+  if (playerLocalSaveTimer) {
+    clearTimeout(playerLocalSaveTimer);
+    playerLocalSaveTimer = null;
   }
 
   const persistNow = () => {
     if (!pendingPlayerSnapshot) return;
     try {
       localStorage.setItem(
-        PLAYER_SNAPSHOT_STORAGE_KEY,
-        JSON.stringify(pendingPlayerSnapshot)
+        localPlayerSnapshotKey(pendingPlayerSnapshot.campaignId),
+        JSON.stringify(pendingPlayerSnapshot.snapshot)
       );
       pendingPlayerSnapshot = null;
     } catch {
@@ -154,51 +298,29 @@ export function publishPlayerSnapshot(
   if (immediatePersist) {
     persistNow();
   } else {
-    playerSaveTimer = setTimeout(persistNow, 120);
+    playerLocalSaveTimer = setTimeout(persistNow, 120);
   }
 }
 
-export function flushPendingStorage(): void {
-  if (dmSaveTimer) {
-    clearTimeout(dmSaveTimer);
-    dmSaveTimer = null;
-  }
-  if (pendingDmCampaign) {
-    try {
-      localStorage.setItem(
-        DM_CAMPAIGN_STORAGE_KEY,
-        JSON.stringify(pendingDmCampaign)
-      );
-      pendingDmCampaign = null;
-    } catch {
-      // Ignore
-    }
-  }
-
-  if (playerSaveTimer) {
-    clearTimeout(playerSaveTimer);
-    playerSaveTimer = null;
-  }
-  if (pendingPlayerSnapshot) {
-    try {
-      localStorage.setItem(
-        PLAYER_SNAPSHOT_STORAGE_KEY,
-        JSON.stringify(pendingPlayerSnapshot)
-      );
-      pendingPlayerSnapshot = null;
-    } catch {
-      // Ignore
-    }
-  }
-}
-
-export function loadPlayerSnapshot(): PlayerSnapshot | null {
+export function loadPlayerSnapshot(campaignId?: string): PlayerSnapshot | null {
   try {
-    const raw = localStorage.getItem(PLAYER_SNAPSHOT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PlayerSnapshot;
-    if (parsed && parsed.map && Array.isArray(parsed.visibleSquares)) {
-      return parsed;
+    const targetId =
+      campaignId ?? getActiveCampaignIdLocal() ?? loadLocalCampaignIndex()[0]?.id;
+    if (targetId) {
+      const raw = localStorage.getItem(localPlayerSnapshotKey(targetId));
+      if (raw) {
+        const parsed = JSON.parse(raw) as PlayerSnapshot;
+        if (parsed && parsed.map && Array.isArray(parsed.visibleSquares)) {
+          return parsed;
+        }
+      }
+    }
+    const legacyRaw = localStorage.getItem(LEGACY_PLAYER_SNAPSHOT_STORAGE_KEY);
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw) as PlayerSnapshot;
+      if (parsed && parsed.map && Array.isArray(parsed.visibleSquares)) {
+        return parsed;
+      }
     }
   } catch {
     // Ignore parse errors
@@ -207,18 +329,24 @@ export function loadPlayerSnapshot(): PlayerSnapshot | null {
 }
 
 export function subscribePlayerSync(
+  campaignId: string,
   onSnapshot: (snapshot: PlayerSnapshot) => void
 ): () => void {
+  const targetKey = localPlayerSnapshotKey(campaignId);
   const ch = getSyncChannel();
   const handleMessage = (event: MessageEvent) => {
-    if (event.data?.type === 'PLAYER_SNAPSHOT' && event.data.payload) {
+    if (
+      event.data?.type === 'PLAYER_SNAPSHOT' &&
+      event.data?.campaignId === campaignId &&
+      event.data.payload
+    ) {
       onSnapshot(event.data.payload as PlayerSnapshot);
     }
   };
   ch?.addEventListener('message', handleMessage);
 
   const onStorage = (e: StorageEvent) => {
-    if (e.key === PLAYER_SNAPSHOT_STORAGE_KEY && e.newValue) {
+    if (e.key === targetKey && e.newValue) {
       try {
         const parsed = JSON.parse(e.newValue) as PlayerSnapshot;
         if (parsed?.map) onSnapshot(parsed);
@@ -235,44 +363,407 @@ export function subscribePlayerSync(
   };
 }
 
+// --- Upstash Redis REST API Sync (Method 1 Keyed Namespace) ---
+
+function authHeaders(token?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function checkStorageBackend(): Promise<{
+  upstashConfigured: boolean;
+  storage: StorageBackendMode;
+}> {
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (!res.ok) {
+      return { upstashConfigured: false, storage: 'local-storage' };
+    }
+    const data = (await res.json()) as { upstashConfigured?: boolean };
+    const upstashConfigured = Boolean(data.upstashConfigured);
+    return {
+      upstashConfigured,
+      storage: upstashConfigured ? 'upstash-redis' : 'local-storage',
+    };
+  } catch {
+    return { upstashConfigured: false, storage: 'local-storage' };
+  }
+}
+
+export async function fetchRemoteCampaignIndex(): Promise<CampaignSummary[] | null> {
+  try {
+    const res = await fetch('/api/campaigns', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { campaigns?: CampaignSummary[] };
+    return Array.isArray(data.campaigns) ? data.campaigns : [];
+  } catch {
+    return null;
+  }
+}
+
+export type RemoteDmFetchResult =
+  | { status: 'ok'; campaign: CampaignData; passwordRequired: boolean }
+  | { status: 'locked' }
+  | { status: 'not_found' }
+  | { status: 'unavailable' };
+
+export async function fetchRemoteDmCampaign(
+  campaignId: string,
+  bearerToken?: string | null
+): Promise<RemoteDmFetchResult> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/dm`,
+      {
+        headers: authHeaders(bearerToken),
+        cache: 'no-store',
+      }
+    );
+    if (res.status === 401) return { status: 'locked' };
+    if (res.status === 404) return { status: 'not_found' };
+    if (!res.ok) return { status: 'unavailable' };
+    const data = (await res.json()) as {
+      campaign?: CampaignData;
+      passwordRequired?: boolean;
+    };
+    if (!data.campaign) return { status: 'not_found' };
+    return {
+      status: 'ok',
+      campaign: data.campaign,
+      passwordRequired: Boolean(data.passwordRequired),
+    };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+export async function saveRemoteDmCampaignNow(
+  campaign: CampaignData,
+  bearerToken?: string | null
+): Promise<{ ok: boolean; locked?: boolean }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaign.id)}/dm`,
+      {
+        method: 'PUT',
+        headers: authHeaders(bearerToken),
+        body: JSON.stringify(campaign),
+      }
+    );
+    if (res.status === 401) return { ok: false, locked: true };
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function scheduleRemoteDmSave(
+  campaign: CampaignData,
+  bearerToken?: string | null,
+  onLocked?: () => void
+): void {
+  pendingRemoteDm = { campaign, token: bearerToken };
+  if (dmRemoteSaveTimer) {
+    clearTimeout(dmRemoteSaveTimer);
+    dmRemoteSaveTimer = null;
+  }
+  dmRemoteSaveTimer = setTimeout(async () => {
+    const target = pendingRemoteDm;
+    pendingRemoteDm = null;
+    if (!target) return;
+    const res = await saveRemoteDmCampaignNow(target.campaign, target.token);
+    if (res.locked && onLocked) onLocked();
+  }, 260);
+}
+
+export async function deleteRemoteCampaign(
+  campaignId: string,
+  bearerToken?: string | null
+): Promise<{ ok: boolean; locked?: boolean }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/dm`,
+      {
+        method: 'DELETE',
+        headers: authHeaders(bearerToken),
+      }
+    );
+    if (res.status === 401) return { ok: false, locked: true };
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function publishRemotePlayerSnapshotNow(
+  campaignId: string,
+  snapshot: PlayerSnapshot,
+  bearerToken?: string | null
+): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
+      {
+        method: 'PUT',
+        headers: authHeaders(bearerToken),
+        body: JSON.stringify(snapshot),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function scheduleRemotePlayerPublish(
+  campaignId: string,
+  snapshot: PlayerSnapshot,
+  bearerToken?: string | null
+): void {
+  pendingRemotePlayer = { campaignId, snapshot, token: bearerToken };
+  if (playerRemoteSaveTimer) {
+    clearTimeout(playerRemoteSaveTimer);
+    playerRemoteSaveTimer = null;
+  }
+  playerRemoteSaveTimer = setTimeout(() => {
+    const target = pendingRemotePlayer;
+    pendingRemotePlayer = null;
+    if (!target) return;
+    void publishRemotePlayerSnapshotNow(
+      target.campaignId,
+      target.snapshot,
+      target.token
+    );
+  }, 200);
+}
+
+export async function fetchRemotePlayerSnapshot(
+  campaignId: string
+): Promise<PlayerSnapshot | null> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
+      { cache: 'no-store' }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { snapshot?: PlayerSnapshot };
+    if (data.snapshot && data.snapshot.map && Array.isArray(data.snapshot.visibleSquares)) {
+      return data.snapshot;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getRemoteCampaignAuthStatus(
+  campaignId: string
+): Promise<{ passwordSet: boolean } | null> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
+      { cache: 'no-store' }
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as { passwordSet: boolean };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyRemoteCampaignAuth(
+  campaignId: string,
+  password: string
+): Promise<{ ok: boolean; token?: string }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'verify', password }),
+      }
+    );
+    if (!res.ok) return { ok: false };
+    return (await res.json()) as { ok: boolean; token?: string };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function setRemoteCampaignAuth(
+  campaignId: string,
+  password: string,
+  currentBearer?: string | null
+): Promise<{ ok: boolean; token?: string; error?: string }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
+      {
+        method: 'POST',
+        headers: authHeaders(currentBearer),
+        body: JSON.stringify({ action: 'set', password }),
+      }
+    );
+    const data = (await res.json()) as {
+      ok?: boolean;
+      token?: string;
+      error?: string;
+    };
+    return { ok: res.ok && Boolean(data.ok), token: data.token, error: data.error };
+  } catch {
+    return { ok: false, error: 'Network error' };
+  }
+}
+
+export async function removeRemoteCampaignAuth(
+  campaignId: string,
+  currentBearer?: string | null
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
+      {
+        method: 'POST',
+        headers: authHeaders(currentBearer),
+        body: JSON.stringify({ action: 'remove' }),
+      }
+    );
+    const data = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: res.ok && Boolean(data.ok), error: data.error };
+  } catch {
+    return { ok: false, error: 'Network error' };
+  }
+}
+
+export function flushPendingStorage(): void {
+  if (dmLocalSaveTimer) {
+    clearTimeout(dmLocalSaveTimer);
+    dmLocalSaveTimer = null;
+  }
+  if (pendingDmCampaign) {
+    writeDmLocalNow(pendingDmCampaign);
+    pendingDmCampaign = null;
+  }
+
+  if (playerLocalSaveTimer) {
+    clearTimeout(playerLocalSaveTimer);
+    playerLocalSaveTimer = null;
+  }
+  if (pendingPlayerSnapshot) {
+    try {
+      localStorage.setItem(
+        localPlayerSnapshotKey(pendingPlayerSnapshot.campaignId),
+        JSON.stringify(pendingPlayerSnapshot.snapshot)
+      );
+      pendingPlayerSnapshot = null;
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (dmRemoteSaveTimer) {
+    clearTimeout(dmRemoteSaveTimer);
+    dmRemoteSaveTimer = null;
+  }
+  if (pendingRemoteDm) {
+    const target = pendingRemoteDm;
+    pendingRemoteDm = null;
+    void saveRemoteDmCampaignNow(target.campaign, target.token);
+  }
+
+  if (playerRemoteSaveTimer) {
+    clearTimeout(playerRemoteSaveTimer);
+    playerRemoteSaveTimer = null;
+  }
+  if (pendingRemotePlayer) {
+    const target = pendingRemotePlayer;
+    pendingRemotePlayer = null;
+    void publishRemotePlayerSnapshotNow(
+      target.campaignId,
+      target.snapshot,
+      target.token
+    );
+  }
+}
+
 export interface StorageVerificationResult {
   dmVerified: boolean;
   playerVerified: boolean;
   dmBytes: number;
   playerBytes: number;
   roundTripMs: number;
+  backend: StorageBackendMode;
 }
 
-export function verifyStorageIntegrity(
+export async function verifyStorageIntegrity(
   campaign: CampaignData,
-  snapshot: PlayerSnapshot
-): StorageVerificationResult {
+  snapshot: PlayerSnapshot,
+  options?: { upstashConfigured?: boolean; bearerToken?: string | null }
+): Promise<StorageVerificationResult> {
   const t0 = performance.now();
   saveDmCampaign(campaign, true);
-  publishPlayerSnapshot(snapshot, true);
+  publishPlayerSnapshot(campaign.id, snapshot, true);
 
-  const dmRaw = localStorage.getItem(DM_CAMPAIGN_STORAGE_KEY) ?? '';
-  const playerRaw = localStorage.getItem(PLAYER_SNAPSHOT_STORAGE_KEY) ?? '';
-  const dmParsed = loadDmCampaign();
-  const playerParsed = loadPlayerSnapshot();
+  const dmRaw = localStorage.getItem(localDmCampaignKey(campaign.id)) ?? '';
+  const playerRaw =
+    localStorage.getItem(localPlayerSnapshotKey(campaign.id)) ?? '';
+  const dmParsed = loadDmCampaign(campaign.id);
+  const playerParsed = loadPlayerSnapshot(campaign.id);
+
+  let backend: StorageBackendMode = 'local-storage';
+  let dmOk = Boolean(
+    dmParsed &&
+      dmParsed.id === campaign.id &&
+      dmParsed.maps.length === campaign.maps.length
+  );
+  let playerOk = Boolean(
+    playerParsed && playerParsed.map.id === snapshot.map.id
+  );
+
+  if (options?.upstashConfigured) {
+    const dmSaved = await saveRemoteDmCampaignNow(campaign, options.bearerToken);
+    const playerSaved = await publishRemotePlayerSnapshotNow(
+      campaign.id,
+      snapshot,
+      options.bearerToken
+    );
+    const [dmLoaded, playerLoaded] = await Promise.all([
+      fetchRemoteDmCampaign(campaign.id, options.bearerToken),
+      fetchRemotePlayerSnapshot(campaign.id),
+    ]);
+    backend = 'upstash-redis';
+    dmOk =
+      dmOk &&
+      dmSaved.ok &&
+      dmLoaded.status === 'ok' &&
+      dmLoaded.campaign.id === campaign.id;
+    playerOk =
+      playerOk &&
+      playerSaved &&
+      Boolean(playerLoaded && playerLoaded.map.id === snapshot.map.id);
+  }
+
   const t1 = performance.now();
-
   return {
-    dmVerified: Boolean(
-      dmParsed &&
-        dmParsed.id === campaign.id &&
-        dmParsed.maps.length === campaign.maps.length
-    ),
-    playerVerified: Boolean(
-      playerParsed && playerParsed.map.id === snapshot.map.id
-    ),
+    dmVerified: dmOk,
+    playerVerified: playerOk,
     dmBytes: new Blob([dmRaw]).size,
     playerBytes: new Blob([playerRaw]).size,
     roundTripMs: Number((t1 - t0).toFixed(2)),
+    backend,
   };
 }
 
-export function encodePlayerShareUrl(snapshot: PlayerSnapshot): string {
+export function encodePlayerShareUrl(
+  snapshot: PlayerSnapshot,
+  campaignId: string
+): string {
   const json = JSON.stringify(snapshot);
   const bytes = new TextEncoder().encode(json);
   let binary = '';
@@ -284,7 +775,7 @@ export function encodePlayerShareUrl(snapshot: PlayerSnapshot): string {
     .replace(/\//g, '_')
     .replace(/=+$/, '');
   const base = `${window.location.origin}${window.location.pathname}`;
-  return `${base}?mode=player#player=${b64}`;
+  return `${base}?mode=player&c=${encodeURIComponent(campaignId)}#player=${b64}`;
 }
 
 export function decodePlayerShareHash(): PlayerSnapshot | null {

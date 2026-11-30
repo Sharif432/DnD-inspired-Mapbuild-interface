@@ -18,6 +18,7 @@ import {
 import {
   BoardTheme,
   CampaignData,
+  CampaignSummary,
   CheckerKind,
   CheckerObject,
   ChessRank,
@@ -27,6 +28,7 @@ import {
   Faction,
   FogSettings,
   PlayerSnapshot,
+  StorageBackendMode,
   TerrainType,
   ToolMode,
   ViewRole,
@@ -34,25 +36,41 @@ import {
 } from './types/map';
 import {
   buildPlayerSnapshot,
+  checkStorageBackend,
   decodePlayerShareHash,
+  deleteLocalCampaign,
+  deleteRemoteCampaign,
   encodePlayerShareUrl,
   exportCampaignJson,
+  fetchRemoteCampaignIndex,
+  fetchRemoteDmCampaign,
+  fetchRemotePlayerSnapshot,
   flushPendingStorage,
   loadDmCampaign,
+  loadLocalCampaignIndex,
   loadPlayerSnapshot,
   publishPlayerSnapshot,
+  publishRemotePlayerSnapshotNow,
+  removeRemoteCampaignAuth,
   sanitizeEncounterForPlayer,
   saveDmCampaign,
+  saveRemoteDmCampaignNow,
+  scheduleRemoteDmSave,
+  scheduleRemotePlayerPublish,
+  setActiveCampaignIdLocal,
+  setRemoteCampaignAuth,
   subscribePlayerSync,
+  toCampaignSummary,
+  verifyRemoteCampaignAuth,
   verifyStorageIntegrity,
 } from './utils/campaignStorage';
 import {
-  clearDmPassword,
-  hasDmPassword,
-  isDmLocked,
-  setDmLockedState,
-  setDmPassword,
-  verifyDmPassword,
+  clearLocalDmPassword,
+  hasLocalDmPassword,
+  isLocalDmLocked,
+  setLocalDmLockedState,
+  setLocalDmPassword,
+  verifyLocalDmPassword,
 } from './utils/dmAuth';
 import {
   computeVisibleSquares,
@@ -99,8 +117,12 @@ function normalizeEncounter(enc: EncounterState): EncounterState {
   };
 }
 
-function loadInitialCampaign(): CampaignData {
-  const stored = loadDmCampaign();
+function isSafeCampaignId(id: string | null): id is string {
+  return Boolean(id && /^[a-zA-Z0-9_-]{3,64}$/.test(id));
+}
+
+function loadInitialCampaign(urlCampaignId: string | null): CampaignData {
+  const stored = loadDmCampaign(urlCampaignId ?? undefined);
   if (stored) {
     return {
       ...stored,
@@ -111,7 +133,7 @@ function loadInitialCampaign(): CampaignData {
     normalizeEncounter(structuredClone(p.state))
   );
   return {
-    id: 'default-campaign',
+    id: urlCampaignId ?? 'default-campaign',
     name: 'Shattered Bastion Campaign',
     updatedAt: new Date().toISOString(),
     activeMapId: initialMaps[0].id,
@@ -122,19 +144,27 @@ function loadInitialCampaign(): CampaignData {
 function detectInitialMode(): {
   role: ViewRole;
   remoteSnapshot: PlayerSnapshot | null;
+  urlCampaignId: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { role: 'dm', remoteSnapshot: null };
-  }
-  const hashSnap = decodePlayerShareHash();
-  if (hashSnap) {
-    return { role: 'player', remoteSnapshot: hashSnap };
+    return { role: 'dm', remoteSnapshot: null, urlCampaignId: null };
   }
   const params = new URLSearchParams(window.location.search);
-  if (params.get('mode') === 'player') {
-    return { role: 'player', remoteSnapshot: null };
+  const rawCid = params.get('c');
+  const urlCampaignId = isSafeCampaignId(rawCid) ? rawCid : null;
+
+  const hashSnap = decodePlayerShareHash();
+  if (hashSnap) {
+    return {
+      role: 'player',
+      remoteSnapshot: hashSnap,
+      urlCampaignId: hashSnap.campaignId ?? urlCampaignId,
+    };
   }
-  return { role: 'dm', remoteSnapshot: null };
+  if (params.get('mode') === 'player') {
+    return { role: 'player', remoteSnapshot: null, urlCampaignId };
+  }
+  return { role: 'dm', remoteSnapshot: null, urlCampaignId };
 }
 
 export default function App() {
@@ -143,11 +173,28 @@ export default function App() {
   const [remoteSnapshot, setRemoteSnapshot] = useState<PlayerSnapshot | null>(
     initialMode.remoteSnapshot
   );
+
+  const [campaign, setCampaign] = useState<CampaignData>(() =>
+    loadInitialCampaign(initialMode.urlCampaignId)
+  );
+  const [campaignIndex, setCampaignIndex] = useState<CampaignSummary[]>(() => {
+    const local = loadLocalCampaignIndex();
+    return local.length > 0
+      ? local
+      : [toCampaignSummary(loadInitialCampaign(initialMode.urlCampaignId))];
+  });
+  const [storageBackend, setStorageBackend] =
+    useState<StorageBackendMode>('local-storage');
   const [syncedSnapshot, setSyncedSnapshot] = useState<PlayerSnapshot | null>(() =>
-    loadPlayerSnapshot()
+    loadPlayerSnapshot(initialMode.urlCampaignId ?? undefined)
   );
 
-  const [campaign, setCampaign] = useState<CampaignData>(loadInitialCampaign);
+  // Server-issued DM session tokens kept strictly in React memory (never persisted to storage)
+  const [dmTokens, setDmTokens] = useState<Record<string, string>>({});
+  const [pendingUnlockCampaignId, setPendingUnlockCampaignId] = useState<string | null>(
+    null
+  );
+
   const [history, setHistory] = useState<EncounterState[]>([]);
   const [redoStack, setRedoStack] = useState<EncounterState[]>([]);
   const [autoSyncPlayer, setAutoSyncPlayer] = useState<boolean>(true);
@@ -184,12 +231,18 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [storageReport, setStorageReport] = useState<string | null>(null);
   const [dmPasswordSet, setDmPasswordSet] = useState<boolean>(() =>
-    hasDmPassword()
+    hasLocalDmPassword(campaign.id)
   );
-  const [dmLocked, setDmLocked] = useState<boolean>(() => isDmLocked());
+  const [dmLocked, setDmLocked] = useState<boolean>(() =>
+    isLocalDmLocked(campaign.id)
+  );
 
   const exportSvgRef = useRef<SVGSVGElement | null>(null);
   const dragStrokeSnapshotRef = useRef<boolean>(false);
+  const remoteBootReadyRef = useRef<boolean>(false);
+  const skipNextSaveRef = useRef<boolean>(false);
+  const dmTokensRef = useRef<Record<string, string>>(dmTokens);
+  dmTokensRef.current = dmTokens;
 
   const dmEncounter = useMemo(() => {
     return (
@@ -213,11 +266,130 @@ export default function App() {
     return () => clearTimeout(t);
   }, [notice]);
 
-  // Debounced DM campaign storage save
+  // Keep campaignIndex summary synchronized with active campaign edits
+  useEffect(() => {
+    setCampaignIndex((prev) => {
+      const summary = toCampaignSummary(campaign);
+      const exists = prev.find((c) => c.id === campaign.id);
+      if (
+        exists &&
+        exists.name === summary.name &&
+        exists.mapCount === summary.mapCount &&
+        exists.updatedAt === summary.updatedAt
+      ) {
+        return prev;
+      }
+      return [summary, ...prev.filter((c) => c.id !== campaign.id)];
+    });
+  }, [campaign]);
+
+  // Probe Upstash Redis backend and hydrate Method 1 campaign on startup
+  useEffect(() => {
+    let cancelled = false;
+
+    const initBackend = async () => {
+      const health = await checkStorageBackend();
+      if (cancelled) return;
+      setStorageBackend(health.storage);
+
+      if (!health.upstashConfigured) {
+        remoteBootReadyRef.current = true;
+        return;
+      }
+
+      const remoteList = await fetchRemoteCampaignIndex();
+      if (cancelled) return;
+      if (remoteList && remoteList.length > 0) {
+        setCampaignIndex(remoteList);
+      }
+
+      const targetId =
+        initialMode.urlCampaignId ??
+        (remoteList && remoteList.length > 0 ? remoteList[0].id : campaign.id);
+
+      if (initialMode.role === 'player' && !initialMode.remoteSnapshot) {
+        const snap = await fetchRemotePlayerSnapshot(targetId);
+        if (!cancelled && snap) {
+          setSyncedSnapshot(snap);
+        }
+        remoteBootReadyRef.current = true;
+        return;
+      }
+
+      if (initialMode.role === 'dm') {
+        const res = await fetchRemoteDmCampaign(
+          targetId,
+          dmTokensRef.current[targetId]
+        );
+        if (cancelled) return;
+        if (res.status === 'ok') {
+          skipNextSaveRef.current = true;
+          const hydrated: CampaignData = {
+            ...res.campaign,
+            maps: res.campaign.maps.map(normalizeEncounter),
+          };
+          setCampaign(hydrated);
+          setActiveCampaignIdLocal(hydrated.id);
+          saveDmCampaign(hydrated, true);
+          setDmPasswordSet(res.passwordRequired);
+          setDmLocked(false);
+        } else if (res.status === 'locked') {
+          setPendingUnlockCampaignId(targetId);
+          setDmPasswordSet(true);
+          setDmLocked(true);
+        } else if (
+          res.status === 'not_found' &&
+          (!remoteList || remoteList.length === 0)
+        ) {
+          // First-time Redis seed with initial campaign
+          await saveRemoteDmCampaignNow(campaign, dmTokensRef.current[campaign.id]);
+          const snap = buildPlayerSnapshot(
+            campaign.id,
+            campaign.name,
+            dmEncounter,
+            dmVisibleSquares
+          );
+          await publishRemotePlayerSnapshotNow(
+            campaign.id,
+            snap,
+            dmTokensRef.current[campaign.id]
+          );
+          const refreshed = await fetchRemoteCampaignIndex();
+          if (!cancelled && refreshed && refreshed.length > 0) {
+            setCampaignIndex(refreshed);
+          }
+        }
+      }
+      remoteBootReadyRef.current = true;
+    };
+
+    void initBackend();
+    return () => {
+      cancelled = true;
+    };
+    // Run once on startup
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Debounced DM campaign storage save (local Method 1 + Upstash Redis)
   useEffect(() => {
     if (remoteSnapshot) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
     saveDmCampaign(campaign);
-  }, [campaign, remoteSnapshot]);
+    if (
+      storageBackend === 'upstash-redis' &&
+      remoteBootReadyRef.current &&
+      !dmLocked
+    ) {
+      scheduleRemoteDmSave(campaign, dmTokens[campaign.id], () => {
+        setDmLocked(true);
+        setDmPasswordSet(true);
+      });
+    }
+  }, [campaign, dmLocked, dmTokens, remoteSnapshot, storageBackend]);
 
   // Flush pending storage writes on page hide/unload so no edits are lost
   useEffect(() => {
@@ -234,31 +406,69 @@ export default function App() {
     };
   }, []);
 
-  // Immediate sub-millisecond BroadcastChannel push + debounced Player snapshot save
+  // Immediate sub-millisecond BroadcastChannel push + debounced Player snapshot save (local + Upstash)
   useEffect(() => {
-    if (remoteSnapshot || !autoSyncPlayer || viewRole !== 'dm') return;
+    if (remoteSnapshot || !autoSyncPlayer || viewRole !== 'dm' || dmLocked) {
+      return;
+    }
     const snap = buildPlayerSnapshot(
+      campaign.id,
       campaign.name,
       dmEncounter,
       dmVisibleSquares
     );
-    publishPlayerSnapshot(snap);
+    publishPlayerSnapshot(campaign.id, snap);
+    if (storageBackend === 'upstash-redis' && remoteBootReadyRef.current) {
+      scheduleRemotePlayerPublish(campaign.id, snap, dmTokens[campaign.id]);
+    }
   }, [
     autoSyncPlayer,
+    campaign.id,
     campaign.name,
     dmEncounter,
+    dmLocked,
+    dmTokens,
     dmVisibleSquares,
     remoteSnapshot,
+    storageBackend,
     viewRole,
   ]);
 
-  // Listen for cross-tab Player updates only when in Player View
+  // Listen for cross-tab Player updates AND remote Upstash Player polling when in Player View
   useEffect(() => {
     if (remoteSnapshot || viewRole !== 'player') return;
-    return subscribePlayerSync((snap) => {
+    const targetId = initialMode.urlCampaignId ?? campaign.id;
+    const unsubscribe = subscribePlayerSync(targetId, (snap) => {
       setSyncedSnapshot(snap);
     });
-  }, [remoteSnapshot, viewRole]);
+
+    if (storageBackend !== 'upstash-redis') {
+      return unsubscribe;
+    }
+
+    let cancelled = false;
+    const pollRemote = async () => {
+      const snap = await fetchRemotePlayerSnapshot(targetId);
+      if (cancelled || !snap) return;
+      setSyncedSnapshot((prev) =>
+        prev?.updatedAt === snap.updatedAt ? prev : snap
+      );
+    };
+    void pollRemote();
+    const timer = setInterval(pollRemote, 1500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      unsubscribe();
+    };
+  }, [
+    campaign.id,
+    initialMode.urlCampaignId,
+    remoteSnapshot,
+    storageBackend,
+    viewRole,
+  ]);
 
   const updateActiveMap = useCallback(
     (
@@ -738,29 +948,164 @@ export default function App() {
         return;
       }
       const normalizedMaps = parsed.maps.map(normalizeEncounter);
-      setCampaign({
-        id: parsed.id || makeId('camp'),
+      const restoredId = isSafeCampaignId(parsed.id) ? parsed.id : makeId('camp');
+      const restored: CampaignData = {
+        id: restoredId,
         name: parsed.name || 'Imported Campaign',
         updatedAt: new Date().toISOString(),
         activeMapId:
           normalizedMaps.find((m) => m.id === parsed.activeMapId)?.id ??
           normalizedMaps[0].id,
         maps: normalizedMaps,
-      });
+      };
+      setCampaign(restored);
+      syncBrowserCampaignQuery(restored.id);
       setHistory([]);
       setRedoStack([]);
       setSelectedId(null);
       setSelectedSquare(null);
-      showNotice(`Restored campaign "${parsed.name}".`);
+      showNotice(`Restored campaign "${restored.name}".`);
     } catch {
       showNotice('Could not parse campaign JSON file.');
     }
   };
 
+  const syncBrowserCampaignQuery = (campaignId: string) => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('c', campaignId);
+      window.history.replaceState(null, '', url.toString());
+    } catch {
+      // Ignore URL update errors
+    }
+  };
+
+  const handleSelectCampaign = async (targetId: string) => {
+    if (targetId === campaign.id && !pendingUnlockCampaignId) return;
+    flushPendingStorage();
+    setSelectedId(null);
+    setSelectedSquare(null);
+    setHistory([]);
+    setRedoStack([]);
+    setStorageReport(null);
+
+    if (storageBackend === 'upstash-redis') {
+      const res = await fetchRemoteDmCampaign(targetId, dmTokens[targetId]);
+      if (res.status === 'locked') {
+        setPendingUnlockCampaignId(targetId);
+        setDmPasswordSet(true);
+        setDmLocked(true);
+        syncBrowserCampaignQuery(targetId);
+        return;
+      }
+      if (res.status === 'ok') {
+        skipNextSaveRef.current = true;
+        const loaded: CampaignData = {
+          ...res.campaign,
+          maps: res.campaign.maps.map(normalizeEncounter),
+        };
+        setCampaign(loaded);
+        saveDmCampaign(loaded, true);
+        setPendingUnlockCampaignId(null);
+        setDmPasswordSet(res.passwordRequired);
+        setDmLocked(false);
+        syncBrowserCampaignQuery(loaded.id);
+        showNotice(`Switched to "${loaded.name}".`);
+        return;
+      }
+    }
+
+    const local = loadDmCampaign(targetId);
+    if (local) {
+      skipNextSaveRef.current = true;
+      const loaded: CampaignData = {
+        ...local,
+        maps: local.maps.map(normalizeEncounter),
+      };
+      setCampaign(loaded);
+      setActiveCampaignIdLocal(loaded.id);
+      setPendingUnlockCampaignId(null);
+      setDmPasswordSet(hasLocalDmPassword(loaded.id));
+      setDmLocked(isLocalDmLocked(loaded.id));
+      syncBrowserCampaignQuery(loaded.id);
+      showNotice(`Switched to "${loaded.name}".`);
+    } else {
+      showNotice('Campaign could not be loaded.');
+    }
+  };
+
+  const handleCreateNewCampaign = async () => {
+    flushPendingStorage();
+    const freshMap = normalizeEncounter({
+      ...structuredClone(ENCOUNTER_PRESETS[4].state),
+      id: makeId('map'),
+      title: 'Encounter 1',
+    });
+    const newCamp: CampaignData = {
+      id: makeId('camp'),
+      name: `Campaign ${campaignIndex.length + 1}`,
+      updatedAt: new Date().toISOString(),
+      activeMapId: freshMap.id,
+      maps: [freshMap],
+    };
+
+    skipNextSaveRef.current = true;
+    setCampaign(newCamp);
+    saveDmCampaign(newCamp, true);
+    const snap = buildPlayerSnapshot(newCamp.id, newCamp.name, freshMap);
+    publishPlayerSnapshot(newCamp.id, snap, true);
+    setSyncedSnapshot(snap);
+    setPendingUnlockCampaignId(null);
+    setDmPasswordSet(false);
+    setDmLocked(false);
+    setHistory([]);
+    setRedoStack([]);
+    setSelectedId(null);
+    setSelectedSquare(null);
+    setStorageReport(null);
+    syncBrowserCampaignQuery(newCamp.id);
+
+    if (storageBackend === 'upstash-redis') {
+      await saveRemoteDmCampaignNow(newCamp);
+      await publishRemotePlayerSnapshotNow(newCamp.id, snap);
+    }
+    showNotice(`Created isolated campaign "${newCamp.name}".`);
+  };
+
+  const handleDeleteCampaign = async (targetId: string) => {
+    if (campaignIndex.length <= 1) return;
+    if (storageBackend === 'upstash-redis') {
+      const del = await deleteRemoteCampaign(targetId, dmTokens[targetId]);
+      if (!del.ok && del.locked) {
+        showNotice('Unlock this campaign with its DM password before deleting.');
+        return;
+      }
+    }
+    const remaining = deleteLocalCampaign(targetId);
+    setCampaignIndex(remaining);
+    const nextId = remaining[0]?.id;
+    if (nextId) {
+      await handleSelectCampaign(nextId);
+    }
+    showNotice('Campaign deleted.');
+  };
+
   const handleCopyPlayerLink = async () => {
-    const snap = buildPlayerSnapshot(campaign.name, dmEncounter);
-    publishPlayerSnapshot(snap);
-    const url = encodePlayerShareUrl(snap);
+    const snap = buildPlayerSnapshot(
+      campaign.id,
+      campaign.name,
+      dmEncounter,
+      dmVisibleSquares
+    );
+    publishPlayerSnapshot(campaign.id, snap, true);
+    if (storageBackend === 'upstash-redis') {
+      await publishRemotePlayerSnapshotNow(
+        campaign.id,
+        snap,
+        dmTokens[campaign.id]
+      );
+    }
+    const url = encodePlayerShareUrl(snap, campaign.id);
     try {
       await navigator.clipboard.writeText(url);
       showNotice('Copied shareable Player View link to clipboard.');
@@ -808,14 +1153,15 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const snap = buildPlayerSnapshot(
+                    campaign.id,
                     campaign.name,
                     dmEncounter,
                     dmVisibleSquares
                   );
-                  publishPlayerSnapshot(snap, true);
+                  publishPlayerSnapshot(campaign.id, snap, true);
                   setSyncedSnapshot(snap);
                   if (dmPasswordSet) {
-                    setDmLockedState(true);
+                    setLocalDmLockedState(campaign.id, true);
                     setDmLocked(true);
                   }
                   setViewRole('player');
@@ -890,21 +1236,53 @@ export default function App() {
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden relative">
         {viewRole === 'dm' && dmLocked ? (
           <DmLockScreen
+            campaignName={
+              pendingUnlockCampaignId
+                ? campaignIndex.find((c) => c.id === pendingUnlockCampaignId)?.name
+                : campaign.name
+            }
             onUnlock={async (pwd) => {
-              const ok = await verifyDmPassword(pwd);
+              const targetId = pendingUnlockCampaignId ?? campaign.id;
+              if (storageBackend === 'upstash-redis') {
+                const authRes = await verifyRemoteCampaignAuth(targetId, pwd);
+                if (!authRes.ok || !authRes.token) {
+                  return false;
+                }
+                const nextToken = authRes.token;
+                setDmTokens((prev) => ({ ...prev, [targetId]: nextToken }));
+                if (pendingUnlockCampaignId) {
+                  const remoteRes = await fetchRemoteDmCampaign(targetId, nextToken);
+                  if (remoteRes.status === 'ok') {
+                    skipNextSaveRef.current = true;
+                    const loaded: CampaignData = {
+                      ...remoteRes.campaign,
+                      maps: remoteRes.campaign.maps.map(normalizeEncounter),
+                    };
+                    setCampaign(loaded);
+                    saveDmCampaign(loaded, true);
+                  }
+                  setPendingUnlockCampaignId(null);
+                }
+                setDmLocked(false);
+                return true;
+              }
+
+              const ok = await verifyLocalDmPassword(targetId, pwd);
               if (ok) {
-                setDmLockedState(false);
+                setLocalDmLockedState(targetId, false);
+                setPendingUnlockCampaignId(null);
                 setDmLocked(false);
               }
               return ok;
             }}
             onSwitchToPlayerView={() => {
               const snap = buildPlayerSnapshot(
+                campaign.id,
                 campaign.name,
                 dmEncounter,
                 dmVisibleSquares
               );
-              publishPlayerSnapshot(snap, true);
+              publishPlayerSnapshot(campaign.id, snap, true);
               setSyncedSnapshot(snap);
               setViewRole('player');
               setSelectedId(null);
@@ -1022,6 +1400,8 @@ export default function App() {
           <RightInspector
             activeTab={inspectorTab}
             campaign={campaign}
+            campaignIndex={campaignIndex}
+            storageBackend={storageBackend}
             encounter={dmEncounter}
             selectedId={selectedId}
             selectedSquare={selectedSquare}
@@ -1031,6 +1411,9 @@ export default function App() {
             storageReport={storageReport}
             dmPasswordSet={dmPasswordSet}
             onChangeTab={setInspectorTab}
+            onSelectCampaign={handleSelectCampaign}
+            onCreateNewCampaign={handleCreateNewCampaign}
+            onDeleteCampaign={handleDeleteCampaign}
             onUpdateCampaignName={(name) =>
               setCampaign((prev) => ({
                 ...prev,
@@ -1100,45 +1483,90 @@ export default function App() {
             }}
             onImportCampaignJson={handleImportCampaignJson}
             onToggleAutoSyncPlayer={() => setAutoSyncPlayer((v) => !v)}
-            onPushPlayerSync={() => {
+            onPushPlayerSync={async () => {
               const snap = buildPlayerSnapshot(
+                campaign.id,
                 campaign.name,
                 dmEncounter,
                 dmVisibleSquares
               );
-              publishPlayerSnapshot(snap, true);
+              publishPlayerSnapshot(campaign.id, snap, true);
               setSyncedSnapshot(snap);
-              showNotice('Pushed map & Fog of War to Player Storage.');
+              if (storageBackend === 'upstash-redis') {
+                await publishRemotePlayerSnapshotNow(
+                  campaign.id,
+                  snap,
+                  dmTokens[campaign.id]
+                );
+                showNotice('Pushed map & Fog of War to Upstash Redis.');
+              } else {
+                showNotice('Pushed map & Fog of War to Player Storage.');
+              }
             }}
             onCopyPlayerLink={handleCopyPlayerLink}
-            onVerifyStorage={() => {
+            onVerifyStorage={async () => {
               const snap = buildPlayerSnapshot(
+                campaign.id,
                 campaign.name,
                 dmEncounter,
                 dmVisibleSquares
               );
-              const res = verifyStorageIntegrity(campaign, snap);
+              const res = await verifyStorageIntegrity(campaign, snap, {
+                upstashConfigured: storageBackend === 'upstash-redis',
+                bearerToken: dmTokens[campaign.id],
+              });
               const dmKb = (res.dmBytes / 1024).toFixed(1);
               const plKb = (res.playerBytes / 1024).toFixed(1);
+              const tag =
+                res.backend === 'upstash-redis' ? 'Upstash Redis' : 'Local Keyed';
               setStorageReport(
                 res.dmVerified && res.playerVerified
-                  ? `Verified · DM ${dmKb} KB · Player ${plKb} KB · ${res.roundTripMs} ms`
+                  ? `${tag} Verified · DM ${dmKb} KB · Player ${plKb} KB · ${res.roundTripMs} ms`
                   : 'Storage verification failed'
               );
             }}
             onSetDmPassword={async (pwd) => {
-              await setDmPassword(pwd);
+              if (storageBackend === 'upstash-redis') {
+                const res = await setRemoteCampaignAuth(
+                  campaign.id,
+                  pwd,
+                  dmTokens[campaign.id]
+                );
+                if (!res.ok || !res.token) {
+                  showNotice(res.error ?? 'Could not save Upstash DM password.');
+                  return;
+                }
+                const nextToken = res.token;
+                setDmTokens((prev) => ({ ...prev, [campaign.id]: nextToken }));
+              } else {
+                await setLocalDmPassword(campaign.id, pwd);
+              }
               setDmPasswordSet(true);
               setDmLocked(false);
-              showNotice('DM password saved.');
+              showNotice('DM password saved for this campaign.');
             }}
             onLockDmView={() => {
-              setDmLockedState(true);
+              setDmTokens((prev) => {
+                const next = { ...prev };
+                delete next[campaign.id];
+                return next;
+              });
+              setLocalDmLockedState(campaign.id, true);
               setDmLocked(true);
               setSelectedId(null);
             }}
-            onRemoveDmPassword={() => {
-              clearDmPassword();
+            onRemoveDmPassword={async () => {
+              if (storageBackend === 'upstash-redis') {
+                const res = await removeRemoteCampaignAuth(
+                  campaign.id,
+                  dmTokens[campaign.id]
+                );
+                if (!res.ok) {
+                  showNotice(res.error ?? 'Could not remove DM password.');
+                  return;
+                }
+              }
+              clearLocalDmPassword(campaign.id);
               setDmPasswordSet(false);
               setDmLocked(false);
               showNotice('DM password removed.');
@@ -1263,8 +1691,8 @@ export default function App() {
               remoteSnapshot
                 ? undefined
                 : () => {
-                    if (dmPasswordSet) {
-                      setDmLockedState(true);
+                    if (dmPasswordSet && !dmTokens[campaign.id]) {
+                      setLocalDmLockedState(campaign.id, true);
                       setDmLocked(true);
                     }
                     setViewRole('dm');

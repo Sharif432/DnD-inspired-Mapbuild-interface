@@ -7,6 +7,7 @@ import {
 } from '../data/presets';
 import {
   CampaignData,
+  CampaignSummary,
   CheckerKind,
   CheckerObject,
   ChessRank,
@@ -16,6 +17,7 @@ import {
   Faction,
   FogSettings,
   GridStyle,
+  StorageBackendMode,
   formatCoord,
   squareKey,
 } from '../types/map';
@@ -43,6 +45,8 @@ export type InspectorTab = 'inspector' | 'campaign' | 'export';
 interface RightInspectorProps {
   activeTab: InspectorTab;
   campaign: CampaignData;
+  campaignIndex: CampaignSummary[];
+  storageBackend: StorageBackendMode;
   encounter: EncounterState;
   selectedId: string | null;
   selectedSquare: { col: number; row: number } | null;
@@ -52,6 +56,9 @@ interface RightInspectorProps {
   storageReport: string | null;
   dmPasswordSet: boolean;
   onChangeTab: (tab: InspectorTab) => void;
+  onSelectCampaign: (campaignId: string) => void;
+  onCreateNewCampaign: () => void;
+  onDeleteCampaign: (campaignId: string) => void;
   onUpdateCampaignName: (name: string) => void;
   onSelectCampaignMap: (mapId: string) => void;
   onAddCampaignMap: () => void;
@@ -87,6 +94,8 @@ interface RightInspectorProps {
 export const RightInspector: React.FC<RightInspectorProps> = ({
   activeTab,
   campaign,
+  campaignIndex,
+  storageBackend,
   encounter,
   selectedId,
   selectedSquare,
@@ -96,6 +105,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   storageReport,
   dmPasswordSet,
   onChangeTab,
+  onSelectCampaign,
+  onCreateNewCampaign,
+  onDeleteCampaign,
   onUpdateCampaignName,
   onSelectCampaignMap,
   onAddCampaignMap,
@@ -815,6 +827,63 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {activeTab === 'campaign' && (
           <div className="space-y-4">
+            {/* Method 1: Keyed Namespace per Campaign */}
+            <div className="p-3 rounded-lg bg-[#10141C] border border-[#262E3E] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F8FAFC]">
+                  Unique Campaigns
+                </span>
+                <span className="font-mono text-[11px] text-[#8A94A6] truncate">
+                  {storageBackend === 'upstash-redis'
+                    ? 'Upstash Redis · Method 1'
+                    : 'Local Keyed · Method 1'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="Active campaign"
+                  value={campaign.id}
+                  onChange={(e) => onSelectCampaign(e.target.value)}
+                  className="flex-1 min-w-0 bg-[#171C26] border border-[#293245] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                >
+                  {campaignIndex.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.mapCount} {c.mapCount === 1 ? 'map' : 'maps'})
+                    </option>
+                  ))}
+                  {!campaignIndex.some((c) => c.id === campaign.id) && (
+                    <option value={campaign.id}>
+                      {campaign.name} ({campaign.maps.length} maps)
+                    </option>
+                  )}
+                </select>
+                <button
+                  type="button"
+                  onClick={onCreateNewCampaign}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-xs font-medium text-amber-200 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                  title="Create a separate blank campaign"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New</span>
+                </button>
+                {campaignIndex.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteCampaign(campaign.id)}
+                    className="p-1.5 rounded bg-[#171C26] border border-[#293245] hover:border-red-500/50 text-[#94A3B8] hover:text-red-300 transition-colors shrink-0 cursor-pointer"
+                    title="Delete current campaign"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="font-mono text-[10px] text-[#6E7A91] truncate">
+                Key: bg:campaign:{campaign.id}:dm
+              </div>
+            </div>
+
             <div>
               <label
                 htmlFor="campaign-name"
@@ -837,7 +906,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 DM & Player Storage Sync
               </div>
               <p className="text-[11px] text-[#8A94A6] leading-relaxed">
-                Sanitizes traps, enemy stats, and Fog of War for your Player View storage and remote Vercel player links.
+                Sanitizes traps, enemy stats, and Fog of War for your Player View storage and remote Upstash player links.
               </p>
 
               <label className="flex items-center justify-between text-xs text-[#CBD5E1] cursor-pointer">
@@ -854,16 +923,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={onPushPlayerSync}
-                  className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-[#11151C] text-xs font-bold transition-colors cursor-pointer"
+                  className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-[#11151C] text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Push Sync</span>
                 </button>
                 <a
-                  href="?mode=player"
+                  href={`?mode=player&c=${encodeURIComponent(campaign.id)}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md bg-[#222A3A] hover:bg-[#2C364B] text-[#E2E8F0] text-xs font-medium transition-colors"
+                  className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md bg-[#222A3A] hover:bg-[#2C364B] text-[#E2E8F0] text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Player Tab</span>

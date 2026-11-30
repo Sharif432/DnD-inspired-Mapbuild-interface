@@ -85,7 +85,17 @@ export interface CampaignData {
   maps: EncounterState[];
 }
 
+export interface CampaignSummary {
+  id: string;
+  name: string;
+  updatedAt: string;
+  mapCount: number;
+}
+
+export type StorageBackendMode = 'upstash-redis' | 'local-storage';
+
 export interface PlayerSnapshot {
+  campaignId?: string;
   campaignName: string;
   updatedAt: string;
   map: EncounterState;

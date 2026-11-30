@@ -74,12 +74,18 @@ You can rename any piece or object in three ways:
 - **DM View**: Full editing controls, visible GM-secret traps, enemy HP/AC/notes, threat aura rings, and translucent fog overlay.
 - **Player View**: Strips all GM-secret traps, enemy stats, and editing tools; renders opaque fog over unexplored squares and allows players to hover coordinates and use **Measure 5ft** (`5 ft` diagonal D&D rule).
 
-### Storage & Sync Architecture
-- **DM Campaign Storage** (`bastion-grid-dm-campaign-v1` in `localStorage`): Persists multi-map campaigns (create, duplicate, switch, delete, JSON backup/restore) using debounced writes (`120 ms`) with automatic flush on page hide/unload.
-- **Player Snapshot Storage** (`bastion-grid-player-snapshot-v1` in `localStorage`) + **Instant IPC Sync**:
-  - Uses a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) with browser Structured Clone transfer for sub-millisecond cross-tab refresh when running **Open Player Tab** (`?mode=player`) on a second monitor or screen-share window.
-  - **Shareable Player Link**: Encodes a sanitized, fog-filtered `PlayerSnapshot` into `#player=<base64url>` for remote players on Vercel.
-  - **Verify DM & Player Storage**: Click **Verify DM & Player Storage** in the **Campaign** tab to run a live round-trip write/read verification and inspect payload sizes (`KB`) and latency (`ms`).
+### Storage & Sync Architecture (Method 1 · Keyed Namespace per Campaign)
+Every campaign gets its own unique `campaignId` and isolated Redis/local namespace so campaigns never overwrite one another:
+- **Upstash Redis Keys** (when `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` are set):
+  - `bg:campaigns:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
+  - `bg:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
+  - `bg:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&c=<campaignId>`)
+  - `bg:campaign:<campaignId>:auth` — salted `scrypt` DM password hash for locking DM access per campaign
+- **Local Keyed Fallback**: When Upstash Redis environment variables are not configured, Bastion Grid automatically stores each campaign under isolated `bastion-grid-campaign:<campaignId>:dm` and `bastion-grid-campaign:<campaignId>:player` keys in `localStorage`.
+- **Low-Latency Refresh**:
+  - Same-browser tabs use a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) for sub-millisecond updates.
+  - Cross-device Player View tabs poll `/api/campaigns/<campaignId>/player` every `1.5 s` from Upstash Redis, or load directly from `#player=<base64url>` shareable links.
+- **Verify DM & Player Storage**: Click **Verify DM & Player Storage** in the **Campaign** tab to run a live round-trip write/read verification against Upstash Redis (or local keyed storage) and inspect payload sizes (`KB`) and latency (`ms`).
 
 ---
 
@@ -107,17 +113,24 @@ Open the **VTT Export** tab (or click **Export VTT PNG** in the top bar):
 
 ---
 
-## 7. Publishing to GitHub & Vercel
+## 7. Publishing to GitHub & Vercel (with Upstash Redis)
 
-1. **Initialize Git & Push to GitHub**:
+1. **Create an Upstash Redis Database**:
+   - Create a free Redis database in [Upstash Console](https://console.upstash.com/) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+2. **Initialize Git & Push to GitHub**:
    ```bash
    git init
    git add .
-   git commit -m "Initial commit: Bastion Grid D&D Tactical Encounter Designer"
+   git commit -m "Bastion Grid with Upstash Redis Method 1 campaign storage"
    git branch -M main
    git remote add origin https://github.com/<your-username>/<your-repo>.git
    git push -u origin main
    ```
-2. **Deploy to Vercel**:
+3. **Deploy to Vercel**:
    - Connect your GitHub repository in [Vercel](https://vercel.com/new) (or run `npx vercel --prod`).
-   - Vercel automatically detects Vite (`Build Command: npm run build`, `Output Directory: dist`) and uses `vercel.json` for SPA routing.
+   - Add Environment Variables in Vercel **Project Settings → Environment Variables**:
+     - `UPSTASH_REDIS_REST_URL`
+     - `UPSTASH_REDIS_REST_TOKEN`
+     - `DM_SESSION_SECRET` (any random 32+ character string used to sign DM session tokens)
+   - Vercel automatically builds Vite (`npm run build` → `dist`), serves serverless routes under `/api/campaigns/*`, and applies `vercel.json`.
+

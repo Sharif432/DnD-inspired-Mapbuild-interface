@@ -2,11 +2,13 @@ import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, Shield } from 'lucide-react';
 
 interface DmLockScreenProps {
+  campaignName?: string;
   onUnlock: (password: string) => Promise<boolean>;
   onSwitchToPlayerView: () => void;
 }
 
 export const DmLockScreen: React.FC<DmLockScreenProps> = ({
+  campaignName,
   onUnlock,
   onSwitchToPlayerView,
 }) => {
@@ -37,7 +39,9 @@ export const DmLockScreen: React.FC<DmLockScreenProps> = ({
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-amber-400">
             <Lock className="w-4 h-4" />
-            <span className="text-xs font-semibold">DM Studio Locked</span>
+            <span className="text-xs font-semibold">
+              {campaignName ? `DM Studio Locked · ${campaignName}` : 'DM Studio Locked'}
+            </span>
           </div>
           <h1 className="font-[Cinzel] text-xl font-bold text-[#F8FAFC]">
             Dungeon Master Access

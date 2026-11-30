@@ -15,7 +15,7 @@ import {
   handleCampaignPlayer,
   handleHealth,
   handleWorkspaceSession,
-} from './server/campaignsApi';
+} from './server/campaignsApi.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

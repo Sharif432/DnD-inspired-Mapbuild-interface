@@ -206,6 +206,8 @@ export default function App() {
   const [storageBackend, setStorageBackend] =
     useState<StorageBackendMode>('local-storage');
   const [storageName, setStorageName] = useState<string>('dnd-storage_upstash');
+  const [missingEnvVars, setMissingEnvVars] = useState<string[]>([]);
+  const [storageStatusError, setStorageStatusError] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState<boolean>(false);
@@ -319,6 +321,10 @@ export default function App() {
       if (cancelled) return;
       setStorageBackend(health.storage);
       setStorageName(health.storageName);
+      setMissingEnvVars(health.missingVars ?? []);
+      setStorageStatusError(
+        health.errorDetail ?? (health.upstashConfigured && !health.pingOk ? health.pingError ?? null : null)
+      );
 
       if (!health.upstashConfigured) {
         remoteBootReadyRef.current = true;
@@ -1053,16 +1059,55 @@ export default function App() {
     }
   };
 
+  const recheckUpstashConnection = async (): Promise<boolean> => {
+    const health = await checkStorageBackend();
+    setStorageBackend(health.storage);
+    setStorageName(health.storageName);
+    setMissingEnvVars(health.missingVars ?? []);
+    setStorageStatusError(
+      health.errorDetail ??
+        (health.upstashConfigured && !health.pingOk
+          ? health.pingError ?? null
+          : null)
+    );
+    if (!health.upstashConfigured) {
+      showNotice(
+        health.errorDetail
+          ? `Upstash check failed: ${health.errorDetail}`
+          : 'Upstash Redis environment variables are still missing in this runtime.'
+      );
+      return false;
+    }
+
+    const sessionRes = await fetchWorkspaceSession(wsTokenRef.current);
+    if (sessionRes.authenticated && sessionRes.workspace) {
+      setWorkspace(sessionRes.workspace);
+      if (sessionRes.campaigns && sessionRes.campaigns.length > 0) {
+        setCampaignIndex(sessionRes.campaigns);
+      }
+      showNotice(`Connected to Upstash Redis (${health.storageName}).`);
+    } else {
+      setShowWorkspaceModal(true);
+      showNotice(`Upstash Redis detected (${health.storageName}). Sign in to a DM Workspace.`);
+    }
+    return true;
+  };
+
   const handleUploadLocalCampaignsToWorkspace = async (
     overrideToken?: string | null,
-    overrideWsId?: string | null
+    overrideWsId?: string | null,
+    forceUpstashReady?: boolean
   ) => {
     const token = overrideToken ?? workspaceToken;
     const wsId = overrideWsId ?? workspace?.id;
-    if (storageBackend !== 'upstash-redis' || !wsId) return;
+    if ((!forceUpstashReady && storageBackend !== 'upstash-redis') || !wsId) return;
 
-    const localCampaigns = loadAllLocalDmCampaigns();
-    const listToUpload = localCampaigns.length > 0 ? localCampaigns : [campaign];
+    const mergedById = new Map<string, CampaignData>();
+    for (const localCamp of loadAllLocalDmCampaigns()) {
+      mergedById.set(localCamp.id, localCamp);
+    }
+    mergedById.set(campaign.id, campaign);
+    const listToUpload = Array.from(mergedById.values());
     let uploaded = 0;
 
     for (const camp of listToUpload) {
@@ -1126,7 +1171,7 @@ export default function App() {
     const hasRemoteCampaigns = Boolean(res.campaigns && res.campaigns.length > 0);
 
     if ((res.created || !hasRemoteCampaigns) && params.uploadLocalOnCreate) {
-      await handleUploadLocalCampaignsToWorkspace(nextToken, res.workspace.id);
+      await handleUploadLocalCampaignsToWorkspace(nextToken, res.workspace.id, true);
       await updateWorkspaceSessionPosition(
         { activeCampaignId: campaign.id, activeMapId: campaign.activeMapId },
         nextToken
@@ -1634,6 +1679,8 @@ export default function App() {
             campaignIndex={campaignIndex}
             storageBackend={storageBackend}
             storageName={storageName}
+            missingEnvVars={missingEnvVars}
+            storageStatusError={storageStatusError}
             workspace={workspace}
             encounter={dmEncounter}
             selectedId={selectedId}
@@ -1645,6 +1692,7 @@ export default function App() {
             dmPasswordSet={dmPasswordSet}
             onChangeTab={setInspectorTab}
             onOpenWorkspaceModal={() => setShowWorkspaceModal(true)}
+            onRecheckUpstash={recheckUpstashConnection}
             onLogoutWorkspace={handleLogoutWorkspace}
             onUploadLocalCampaignsToWorkspace={() =>
               void handleUploadLocalCampaignsToWorkspace()
@@ -1970,7 +2018,10 @@ export default function App() {
           <WorkspaceModal
             currentWorkspaceId={workspace?.id ?? null}
             upstashConfigured={storageBackend === 'upstash-redis'}
+            missingEnvVars={missingEnvVars}
+            storageStatusError={storageStatusError}
             localCampaignCount={loadAllLocalDmCampaigns().length}
+            onRecheckConnection={recheckUpstashConnection}
             onConnect={handleConnectWorkspace}
             onClose={() => setShowWorkspaceModal(false)}
           />

@@ -51,6 +51,8 @@ interface RightInspectorProps {
   campaignIndex: CampaignSummary[];
   storageBackend: StorageBackendMode;
   storageName: string;
+  missingEnvVars?: string[];
+  storageStatusError?: string | null;
   workspace: WorkspaceInfo | null;
   encounter: EncounterState;
   selectedId: string | null;
@@ -62,6 +64,7 @@ interface RightInspectorProps {
   dmPasswordSet: boolean;
   onChangeTab: (tab: InspectorTab) => void;
   onOpenWorkspaceModal: () => void;
+  onRecheckUpstash: () => Promise<boolean>;
   onLogoutWorkspace: () => void;
   onUploadLocalCampaignsToWorkspace: () => void;
   onSelectCampaign: (campaignId: string) => void;
@@ -105,6 +108,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   campaignIndex,
   storageBackend,
   storageName,
+  missingEnvVars = [],
+  storageStatusError = null,
   workspace,
   encounter,
   selectedId,
@@ -116,6 +121,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   dmPasswordSet,
   onChangeTab,
   onOpenWorkspaceModal,
+  onRecheckUpstash,
   onLogoutWorkspace,
   onUploadLocalCampaignsToWorkspace,
   onSelectCampaign,
@@ -157,6 +163,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [rosterEditingId, setRosterEditingId] = useState<string | null>(null);
   const [rosterDraft, setRosterDraft] = useState<string>('');
   const [dmPasswordDraft, setDmPasswordDraft] = useState<string>('');
+  const [recheckingUpstash, setRecheckingUpstash] = useState<boolean>(false);
 
   const selectedCombatant = encounter.combatants.find((c) => c.id === selectedId) ?? null;
   const selectedObject = encounter.objects.find((o) => o.id === selectedId) ?? null;
@@ -906,9 +913,46 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   </div>
                 )
               ) : (
-                <p className="text-[11px] text-[#94A3B8] leading-relaxed">
-                  Upstash Redis is not configured in this runtime yet (<code>KV_REST_API_URL</code> / <code>KV_REST_API_TOKEN</code> or <code>UPSTASH_REDIS_REST_*</code>). Data is stored in this browser only.
-                </p>
+                <div className="space-y-2">
+                  <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                    {storageStatusError ? (
+                      <>
+                        Upstash health check error: <code>{storageStatusError}</code>.
+                      </>
+                    ) : (
+                      <>
+                        Missing in this runtime:{' '}
+                        <code>
+                          {missingEnvVars.length > 0
+                            ? missingEnvVars.join(', ')
+                            : 'KV_REST_API_URL / KV_REST_API_TOKEN'}
+                        </code>
+                        . Saving to this browser until connected.
+                      </>
+                    )}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={recheckingUpstash}
+                    onClick={async () => {
+                      setRecheckingUpstash(true);
+                      await onRecheckUpstash();
+                      setRecheckingUpstash(false);
+                    }}
+                    className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded bg-[#171C26] border border-[#293245] hover:border-amber-500/50 text-[11px] font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 text-amber-400 ${
+                        recheckingUpstash ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>
+                      {recheckingUpstash
+                        ? 'Checking Upstash…'
+                        : 'Check Upstash Connection'}
+                    </span>
+                  </button>
+                </div>
               )}
             </div>
 

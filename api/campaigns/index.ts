@@ -1,5 +1,5 @@
-import type { ApiRequestLike, ApiResponseLike } from '../../server/campaignsApi';
-import { handleCampaignIndex } from '../../server/campaignsApi';
+import type { ApiRequestLike, ApiResponseLike } from '../../server/campaignsApi.js';
+import { handleCampaignIndex } from '../../server/campaignsApi.js';
 
 export default async function handler(
   req: ApiRequestLike,

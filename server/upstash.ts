@@ -46,27 +46,57 @@ export function getStorageName(): string {
   return 'dnd-storage_upstash';
 }
 
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
 export function getUpstashCredentials(): {
   baseUrl: string | null;
   token: string | null;
   readOnlyToken: string | null;
 } {
   const url = (
-    process.env.UPSTASH_REDIS_REST_URL?.trim() ||
-    process.env.KV_REST_API_URL?.trim() ||
-    ''
+    cleanEnvValue(process.env.UPSTASH_REDIS_REST_URL) ||
+    cleanEnvValue(process.env.KV_REST_API_URL)
   ).replace(/\/+$/, '');
   const token =
-    process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
-    process.env.KV_REST_API_TOKEN?.trim() ||
-    '';
+    cleanEnvValue(process.env.UPSTASH_REDIS_REST_TOKEN) ||
+    cleanEnvValue(process.env.KV_REST_API_TOKEN);
   const readOnlyToken =
-    process.env.KV_REST_API_READ_ONLY_TOKEN?.trim() || token;
+    cleanEnvValue(process.env.KV_REST_API_READ_ONLY_TOKEN) || token;
 
   if (!url || !token || !/^https?:\/\//i.test(url)) {
     return { baseUrl: null, token: null, readOnlyToken: null };
   }
   return { baseUrl: url, token, readOnlyToken };
+}
+
+export function getUpstashEnvDiagnostics(): {
+  hasUrl: boolean;
+  hasToken: boolean;
+  hasReadOnlyToken: boolean;
+  missingVars: string[];
+} {
+  const rawUrl =
+    cleanEnvValue(process.env.UPSTASH_REDIS_REST_URL) ||
+    cleanEnvValue(process.env.KV_REST_API_URL);
+  const rawToken =
+    cleanEnvValue(process.env.UPSTASH_REDIS_REST_TOKEN) ||
+    cleanEnvValue(process.env.KV_REST_API_TOKEN);
+  const rawReadOnly = cleanEnvValue(process.env.KV_REST_API_READ_ONLY_TOKEN);
+
+  const hasUrl = Boolean(rawUrl && /^https?:\/\//i.test(rawUrl));
+  const hasToken = Boolean(rawToken);
+  const hasReadOnlyToken = Boolean(rawReadOnly);
+
+  const missingVars: string[] = [];
+  if (!hasUrl) missingVars.push('KV_REST_API_URL (or UPSTASH_REDIS_REST_URL)');
+  if (!hasToken) {
+    missingVars.push('KV_REST_API_TOKEN (or UPSTASH_REDIS_REST_TOKEN)');
+  }
+
+  return { hasUrl, hasToken, hasReadOnlyToken, missingVars };
 }
 
 export function isUpstashConfigured(): boolean {
@@ -185,6 +215,18 @@ export async function redisDel(key: string): Promise<void> {
   await upstashCommand(['DEL', key]);
 }
 
+export async function pingUpstash(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await upstashCommand<string>(['PING']);
+    return { ok: res === 'PONG' || Boolean(res) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Upstash connection failed',
+    };
+  }
+}
+
 export function hashPasscodeScrypt(passcode: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
@@ -270,13 +312,14 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 export function formatSessionCookie(
   token: string,
   maxAgeSeconds: number,
-  isSecure: boolean
+  isSecure: boolean,
+  crossSite = false
 ): string {
   const parts = [
     `${WORKSPACE_SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure && crossSite ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (isSecure) {

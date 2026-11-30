@@ -7,12 +7,14 @@ import {
   createOpaqueSessionToken,
   formatSessionCookie,
   getStorageName,
+  getUpstashEnvDiagnostics,
   hashPasscodeScrypt,
   isUpstashConfigured,
   isValidCampaignId,
   isValidWorkspaceId,
   normalizeWorkspaceId,
   parseCookies,
+  pingUpstash,
   redisDel,
   redisExpire,
   redisGetJson,
@@ -27,7 +29,7 @@ import {
   wsMetaKey,
   wsPlayerSnapshotKey,
   wsSessionKey,
-} from './upstash';
+} from './upstash.js';
 
 export interface ApiRequestLike {
   method?: string;
@@ -63,6 +65,25 @@ function isSecureRequest(req: ApiRequestLike): boolean {
       process.env.VERCEL === '1' ||
       process.env.NODE_ENV === 'production'
   );
+}
+
+function isCrossSiteRequest(req: ApiRequestLike): boolean {
+  return getHeader(req, 'sec-fetch-site')?.toLowerCase() === 'cross-site';
+}
+
+function parseRequestBody<T>(req: ApiRequestLike): T | null {
+  if (!req.body) return null;
+  if (typeof req.body === 'string') {
+    try {
+      return JSON.parse(req.body) as T;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof req.body === 'object') {
+    return req.body as T;
+  }
+  return null;
 }
 
 function extractQueryString(req: ApiRequestLike, key: string): string | null {
@@ -165,11 +186,26 @@ export async function handleHealth(
   _req: ApiRequestLike,
   res: ApiResponseLike
 ): Promise<void> {
+  const configured = isUpstashConfigured();
+  const diag = getUpstashEnvDiagnostics();
+  let pingOk = false;
+  let pingError: string | undefined;
+
+  if (configured) {
+    const ping = await pingUpstash();
+    pingOk = ping.ok;
+    pingError = ping.error;
+  }
+
   res.status(200).json({
     ok: true,
-    storage: isUpstashConfigured() ? 'upstash-redis' : 'local-only',
-    upstashConfigured: isUpstashConfigured(),
+    storage: configured ? 'upstash-redis' : 'local-only',
+    upstashConfigured: configured,
     storageName: getStorageName(),
+    pingOk,
+    pingError,
+    missingVars: diag.missingVars,
+    hasReadOnlyToken: diag.hasReadOnlyToken,
   });
 }
 
@@ -186,6 +222,7 @@ export async function handleWorkspaceSession(
   }
 
   const secure = isSecureRequest(req);
+  const crossSite = isCrossSiteRequest(req);
 
   if (req.method === 'GET') {
     const resolved = await resolveWorkspaceSession(req);
@@ -246,12 +283,13 @@ export async function handleWorkspaceSession(
   }
 
   if (req.method === 'POST') {
-    const body = req.body as {
-      action?: 'login' | 'logout' | 'set_passcode';
-      workspaceId?: string;
-      passcode?: string;
-      label?: string;
-    };
+    const body =
+      parseRequestBody<{
+        action?: 'login' | 'logout' | 'set_passcode';
+        workspaceId?: string;
+        passcode?: string;
+        label?: string;
+      }>(req) ?? {};
     const action = body?.action ?? 'login';
 
     if (action === 'logout') {
@@ -259,7 +297,10 @@ export async function handleWorkspaceSession(
       if (token) {
         await redisDel(wsSessionKey(token));
       }
-      res.setHeader?.('Set-Cookie', formatSessionCookie('', 0, secure));
+      res.setHeader?.(
+        'Set-Cookie',
+        formatSessionCookie('', 0, secure, crossSite)
+      );
       res.status(200).json({ ok: true, authenticated: false });
       return;
     }
@@ -342,7 +383,7 @@ export async function handleWorkspaceSession(
     await redisSetJsonEx(wsSessionKey(newToken), sessionRecord, SESSION_TTL_SECONDS);
     res.setHeader?.(
       'Set-Cookie',
-      formatSessionCookie(newToken, SESSION_TTL_SECONDS, secure)
+      formatSessionCookie(newToken, SESSION_TTL_SECONDS, secure, crossSite)
     );
 
     const campaigns =
@@ -393,11 +434,12 @@ export async function handleWorkspaceSession(
       return;
     }
 
-    const body = req.body as {
-      activeCampaignId?: string;
-      activeMapId?: string;
-      label?: string;
-    };
+    const body =
+      parseRequestBody<{
+        activeCampaignId?: string;
+        activeMapId?: string;
+        label?: string;
+      }>(req) ?? {};
     const now = new Date().toISOString();
     const nextCampaignId =
       typeof body?.activeCampaignId === 'string' &&
@@ -556,13 +598,13 @@ export async function handleCampaignDm(
       });
       return;
     }
-    const body = req.body as {
+    const body = parseRequestBody<{
       id?: string;
       name?: string;
       updatedAt?: string;
       activeMapId?: string;
       maps?: unknown[];
-    };
+    }>(req);
     if (
       !body ||
       typeof body.name !== 'string' ||
@@ -698,11 +740,11 @@ export async function handleCampaignPlayer(
       res.status(401).json({ error: 'DM password required' });
       return;
     }
-    const body = req.body as {
+    const body = parseRequestBody<{
       campaignName?: string;
       map?: unknown;
       visibleSquares?: unknown[];
-    };
+    }>(req);
     if (!body || !body.map || !Array.isArray(body.visibleSquares)) {
       res.status(400).json({ error: 'Invalid player snapshot payload' });
       return;
@@ -759,10 +801,11 @@ export async function handleCampaignAuth(
   }
 
   if (req.method === 'POST') {
-    const body = req.body as {
-      action?: 'verify' | 'set' | 'remove';
-      password?: string;
-    };
+    const body =
+      parseRequestBody<{
+        action?: 'verify' | 'set' | 'remove';
+        password?: string;
+      }>(req) ?? {};
     const action = body?.action;
     const password = typeof body?.password === 'string' ? body.password : '';
     const storedAuth = await redisGetJson<{ hash: string }>(

@@ -396,11 +396,17 @@ function buildApiHeaders(
   return headers;
 }
 
-export async function checkStorageBackend(): Promise<{
+export interface StorageHealthCheckResult {
   upstashConfigured: boolean;
   storage: StorageBackendMode;
   storageName: string;
-}> {
+  pingOk: boolean;
+  pingError?: string;
+  missingVars?: string[];
+  errorDetail?: string;
+}
+
+export async function checkStorageBackend(): Promise<StorageHealthCheckResult> {
   try {
     const res = await fetch('/api/health', {
       cache: 'no-store',
@@ -411,11 +417,26 @@ export async function checkStorageBackend(): Promise<{
         upstashConfigured: false,
         storage: 'local-storage',
         storageName: 'dnd-storage_upstash',
+        pingOk: false,
+        errorDetail: `/api/health returned HTTP ${res.status}`,
+      };
+    }
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      return {
+        upstashConfigured: false,
+        storage: 'local-storage',
+        storageName: 'dnd-storage_upstash',
+        pingOk: false,
+        errorDetail: '/api/health did not return JSON',
       };
     }
     const data = (await res.json()) as {
       upstashConfigured?: boolean;
       storageName?: string;
+      pingOk?: boolean;
+      pingError?: string;
+      missingVars?: string[];
     };
     const upstashConfigured = Boolean(data.upstashConfigured);
     const storageName =
@@ -426,12 +447,18 @@ export async function checkStorageBackend(): Promise<{
       upstashConfigured,
       storage: upstashConfigured ? 'upstash-redis' : 'local-storage',
       storageName,
+      pingOk: Boolean(data.pingOk),
+      pingError: data.pingError,
+      missingVars: Array.isArray(data.missingVars) ? data.missingVars : [],
     };
-  } catch {
+  } catch (err) {
     return {
       upstashConfigured: false,
       storage: 'local-storage',
       storageName: 'dnd-storage_upstash',
+      pingOk: false,
+      errorDetail:
+        err instanceof Error ? err.message : 'Unable to reach /api/health',
     };
   }
 }

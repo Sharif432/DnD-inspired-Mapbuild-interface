@@ -1,5 +1,5 @@
-import type { ApiRequestLike, ApiResponseLike } from '../../server/campaignsApi';
-import { handleWorkspaceSession } from '../../server/campaignsApi';
+import type { ApiRequestLike, ApiResponseLike } from '../../server/campaignsApi.js';
+import { handleWorkspaceSession } from '../../server/campaignsApi.js';
 
 export default async function handler(
   req: ApiRequestLike,

@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
-import { Cloud, KeyRound, Lock, X } from 'lucide-react';
+import { Cloud, KeyRound, Lock, RefreshCw, X } from 'lucide-react';
 
 interface WorkspaceModalProps {
   currentWorkspaceId: string | null;
   upstashConfigured: boolean;
+  missingEnvVars?: string[];
+  storageStatusError?: string | null;
   localCampaignCount: number;
+  onRecheckConnection: () => Promise<boolean>;
   onConnect: (params: {
     workspaceId: string;
     passcode: string;
@@ -16,7 +19,10 @@ interface WorkspaceModalProps {
 export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   currentWorkspaceId,
   upstashConfigured,
+  missingEnvVars = [],
+  storageStatusError = null,
   localCampaignCount,
+  onRecheckConnection,
   onConnect,
   onClose,
 }) => {
@@ -26,6 +32,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   const [passcode, setPasscode] = useState('');
   const [uploadLocalOnCreate, setUploadLocalOnCreate] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -88,8 +95,37 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
         </p>
 
         {!upstashConfigured && (
-          <div className="p-3 rounded-lg bg-[#10141C] border border-amber-500/40 text-xs text-amber-200 leading-relaxed">
-            Upstash Redis environment variables (<code>KV_REST_API_URL</code> / <code>KV_REST_API_TOKEN</code> or <code>UPSTASH_REDIS_REST_*</code>) are not configured on this server yet, so saves stay in local browser storage.
+          <div className="p-3 rounded-lg bg-[#10141C] border border-amber-500/40 text-xs text-amber-200 leading-relaxed space-y-2">
+            <div>
+              {storageStatusError ? (
+                <span>
+                  Upstash API check failed: <code>{storageStatusError}</code>.
+                </span>
+              ) : (
+                <span>
+                  Missing in this runtime:{' '}
+                  <code>
+                    {missingEnvVars.length > 0
+                      ? missingEnvVars.join(', ')
+                      : 'KV_REST_API_URL / KV_REST_API_TOKEN'}
+                  </code>
+                  . Add them in your hosting Env Vars (Vercel or AI Studio Secrets) to enable cloud saving.
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={rechecking}
+              onClick={async () => {
+                setRechecking(true);
+                await onRecheckConnection();
+                setRechecking(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#222A3A] hover:bg-[#2C364B] text-[11px] font-medium text-[#E2E8F0] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${rechecking ? 'animate-spin' : ''}`} />
+              <span>{rechecking ? 'Checking…' : 'Re-check Upstash Connection'}</span>
+            </button>
           </div>
         )}
 

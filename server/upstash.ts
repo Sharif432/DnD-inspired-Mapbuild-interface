@@ -7,6 +7,27 @@ export interface CampaignIndexEntry {
   mapCount: number;
 }
 
+export interface WorkspaceMetaRecord {
+  id: string;
+  label: string;
+  passcodeHash?: string;
+  activeCampaignId?: string;
+  activeMapId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RedisSessionRecord {
+  workspaceId: string;
+  activeCampaignId?: string;
+  activeMapId?: string;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export const WORKSPACE_SESSION_COOKIE = 'bg_ws_session';
+export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+
 const SESSION_SECRET_FALLBACK = crypto.randomBytes(32);
 
 function getSessionSecret(): Buffer {
@@ -27,19 +48,50 @@ export function isValidCampaignId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{3,64}$/.test(id);
 }
 
-// Method 1: Keyed Namespace per Campaign
+export function normalizeWorkspaceId(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function isValidWorkspaceId(id: string): boolean {
+  return /^[a-z0-9][a-z0-9_-]{2,47}$/.test(id);
+}
+
+// Method 1 + Workspace Namespace Keys
 export const CAMPAIGN_INDEX_KEY = 'bg:campaigns:index';
 
-export function dmCampaignKey(campaignId: string): string {
-  return `bg:campaign:${campaignId}:dm`;
+export function wsMetaKey(workspaceId: string): string {
+  return `bg:ws:${workspaceId}:meta`;
 }
 
-export function playerSnapshotKey(campaignId: string): string {
-  return `bg:campaign:${campaignId}:player`;
+export function wsIndexKey(workspaceId: string): string {
+  return `bg:ws:${workspaceId}:index`;
 }
 
-export function dmAuthKey(campaignId: string): string {
-  return `bg:campaign:${campaignId}:auth`;
+export function wsDmCampaignKey(workspaceId: string, campaignId: string): string {
+  return `bg:ws:${workspaceId}:campaign:${campaignId}:dm`;
+}
+
+export function wsPlayerSnapshotKey(
+  workspaceId: string,
+  campaignId: string
+): string {
+  return `bg:ws:${workspaceId}:campaign:${campaignId}:player`;
+}
+
+export function wsDmAuthKey(workspaceId: string, campaignId: string): string {
+  return `bg:ws:${workspaceId}:campaign:${campaignId}:auth`;
+}
+
+export function hashSessionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function wsSessionKey(rawToken: string): string {
+  return `bg:session:${hashSessionToken(rawToken)}`;
+}
+
+export function createOpaqueSessionToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
 }
 
 async function upstashCommand<T = unknown>(
@@ -85,6 +137,18 @@ export async function redisSetJson(key: string, value: unknown): Promise<void> {
   await upstashCommand(['SET', key, JSON.stringify(value)]);
 }
 
+export async function redisSetJsonEx(
+  key: string,
+  value: unknown,
+  ttlSeconds: number
+): Promise<void> {
+  await upstashCommand(['SET', key, JSON.stringify(value), 'EX', ttlSeconds]);
+}
+
+export async function redisExpire(key: string, ttlSeconds: number): Promise<void> {
+  await upstashCommand(['EXPIRE', key, ttlSeconds]);
+}
+
 export async function redisDel(key: string): Promise<void> {
   await upstashCommand(['DEL', key]);
 }
@@ -109,7 +173,7 @@ export function verifyPasscodeScrypt(passcode: string, stored: string): boolean 
 export function signDmBearerToken(campaignId: string): string {
   const payload = JSON.stringify({
     cid: campaignId,
-    exp: Date.now() + 1000 * 60 * 60 * 12, // 12h session
+    exp: Date.now() + 1000 * 60 * 60 * 12,
   });
   const b64 = Buffer.from(payload, 'utf8').toString('base64url');
   const sig = crypto
@@ -150,4 +214,41 @@ export function verifyDmBearerToken(
   } catch {
     return false;
   }
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  if (!cookieHeader) return {};
+  const out: Record<string, string> = {};
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+export function formatSessionCookie(
+  token: string,
+  maxAgeSeconds: number,
+  isSecure: boolean
+): string {
+  const parts = [
+    `${WORKSPACE_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isSecure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
 }

@@ -1,18 +1,31 @@
 import {
-  CAMPAIGN_INDEX_KEY,
   CampaignIndexEntry,
-  dmAuthKey,
-  dmCampaignKey,
+  RedisSessionRecord,
+  SESSION_TTL_SECONDS,
+  WORKSPACE_SESSION_COOKIE,
+  WorkspaceMetaRecord,
+  createOpaqueSessionToken,
+  formatSessionCookie,
   hashPasscodeScrypt,
   isUpstashConfigured,
   isValidCampaignId,
-  playerSnapshotKey,
+  isValidWorkspaceId,
+  normalizeWorkspaceId,
+  parseCookies,
   redisDel,
+  redisExpire,
   redisGetJson,
   redisSetJson,
+  redisSetJsonEx,
   signDmBearerToken,
   verifyDmBearerToken,
   verifyPasscodeScrypt,
+  wsDmAuthKey,
+  wsDmCampaignKey,
+  wsIndexKey,
+  wsMetaKey,
+  wsPlayerSnapshotKey,
+  wsSessionKey,
 } from './upstash';
 
 export interface ApiRequestLike {
@@ -26,6 +39,11 @@ export interface ApiRequestLike {
 export interface ApiResponseLike {
   status: (code: number) => ApiResponseLike;
   json: (data: unknown) => void;
+  setHeader?: (name: string, value: string | string[]) => unknown;
+}
+
+interface SessionPayload extends RedisSessionRecord {
+  unlockedCampaigns?: string[];
 }
 
 function getHeader(
@@ -37,40 +55,109 @@ function getHeader(
   return val;
 }
 
+function isSecureRequest(req: ApiRequestLike): boolean {
+  const proto = getHeader(req, 'x-forwarded-proto');
+  return Boolean(
+    proto?.includes('https') ||
+      process.env.VERCEL === '1' ||
+      process.env.NODE_ENV === 'production'
+  );
+}
+
+function extractQueryString(req: ApiRequestLike, key: string): string | null {
+  const raw = req.params?.[key] ?? req.query?.[key];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  return typeof val === 'string' ? val : null;
+}
+
 function extractCampaignId(req: ApiRequestLike): string | null {
-  const raw = req.params?.id ?? req.query?.id;
-  const id = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof id !== 'string' || !isValidCampaignId(id)) return null;
+  const id = extractQueryString(req, 'id');
+  if (!id || !isValidCampaignId(id)) return null;
   return id;
+}
+
+function extractWorkspaceToken(req: ApiRequestLike): string | null {
+  const headerToken = getHeader(req, 'x-workspace-session')?.trim();
+  if (headerToken && headerToken.length >= 16) return headerToken;
+  const cookies = parseCookies(getHeader(req, 'cookie'));
+  const cookieToken = cookies[WORKSPACE_SESSION_COOKIE]?.trim();
+  if (cookieToken && cookieToken.length >= 16) return cookieToken;
+  return null;
+}
+
+async function resolveWorkspaceSession(req: ApiRequestLike): Promise<{
+  token: string;
+  session: SessionPayload;
+  meta: WorkspaceMetaRecord;
+} | null> {
+  const token = extractWorkspaceToken(req);
+  if (!token) return null;
+
+  const key = wsSessionKey(token);
+  const session = await redisGetJson<SessionPayload>(key);
+  if (!session?.workspaceId || !isValidWorkspaceId(session.workspaceId)) {
+    return null;
+  }
+
+  const meta = await redisGetJson<WorkspaceMetaRecord>(
+    wsMetaKey(session.workspaceId)
+  );
+  if (!meta) return null;
+
+  return { token, session, meta };
 }
 
 async function isAuthorizedForCampaign(
   req: ApiRequestLike,
-  campaignId: string
+  workspaceId: string,
+  campaignId: string,
+  session: SessionPayload
 ): Promise<{ authorized: boolean; passwordRequired: boolean }> {
-  const storedAuth = await redisGetJson<{ hash: string }>(dmAuthKey(campaignId));
+  const storedAuth = await redisGetJson<{ hash: string }>(
+    wsDmAuthKey(workspaceId, campaignId)
+  );
   if (!storedAuth?.hash) {
     return { authorized: true, passwordRequired: false };
+  }
+  if (session.unlockedCampaigns?.includes(campaignId)) {
+    return { authorized: true, passwordRequired: true };
   }
   const ok = verifyDmBearerToken(getHeader(req, 'authorization'), campaignId);
   return { authorized: ok, passwordRequired: true };
 }
 
-async function upsertCampaignIndex(entry: CampaignIndexEntry): Promise<void> {
+async function upsertWorkspaceCampaignIndex(
+  workspaceId: string,
+  entry: CampaignIndexEntry
+): Promise<void> {
   const current =
-    (await redisGetJson<CampaignIndexEntry[]>(CAMPAIGN_INDEX_KEY)) ?? [];
+    (await redisGetJson<CampaignIndexEntry[]>(wsIndexKey(workspaceId))) ?? [];
   const next = [
     entry,
     ...current.filter((item) => item.id !== entry.id),
   ].slice(0, 100);
-  await redisSetJson(CAMPAIGN_INDEX_KEY, next);
+  await redisSetJson(wsIndexKey(workspaceId), next);
 }
 
-async function removeFromCampaignIndex(campaignId: string): Promise<void> {
+async function removeFromWorkspaceCampaignIndex(
+  workspaceId: string,
+  campaignId: string
+): Promise<void> {
   const current =
-    (await redisGetJson<CampaignIndexEntry[]>(CAMPAIGN_INDEX_KEY)) ?? [];
+    (await redisGetJson<CampaignIndexEntry[]>(wsIndexKey(workspaceId))) ?? [];
   const next = current.filter((item) => item.id !== campaignId);
-  await redisSetJson(CAMPAIGN_INDEX_KEY, next);
+  await redisSetJson(wsIndexKey(workspaceId), next);
+}
+
+function sanitizeWorkspaceMetaForClient(meta: WorkspaceMetaRecord) {
+  return {
+    id: meta.id,
+    label: meta.label,
+    hasPasscode: Boolean(meta.passcodeHash),
+    activeCampaignId: meta.activeCampaignId ?? null,
+    activeMapId: meta.activeMapId ?? null,
+    updatedAt: meta.updatedAt,
+  };
 }
 
 export async function handleHealth(
@@ -82,6 +169,278 @@ export async function handleHealth(
     storage: isUpstashConfigured() ? 'upstash-redis' : 'local-only',
     upstashConfigured: isUpstashConfigured(),
   });
+}
+
+export async function handleWorkspaceSession(
+  req: ApiRequestLike,
+  res: ApiResponseLike
+): Promise<void> {
+  if (!isUpstashConfigured()) {
+    res.status(200).json({
+      authenticated: false,
+      upstashConfigured: false,
+    });
+    return;
+  }
+
+  const secure = isSecureRequest(req);
+
+  if (req.method === 'GET') {
+    const resolved = await resolveWorkspaceSession(req);
+    if (!resolved) {
+      res.status(200).json({
+        authenticated: false,
+        upstashConfigured: true,
+      });
+      return;
+    }
+
+    const { token, session, meta } = resolved;
+    const now = new Date().toISOString();
+    const updatedSession: SessionPayload = {
+      ...session,
+      lastSeenAt: now,
+    };
+    await redisSetJsonEx(wsSessionKey(token), updatedSession, SESSION_TTL_SECONDS);
+
+    const campaigns =
+      (await redisGetJson<CampaignIndexEntry[]>(wsIndexKey(meta.id))) ?? [];
+    const targetCampaignId =
+      session.activeCampaignId ?? meta.activeCampaignId ?? campaigns[0]?.id ?? null;
+
+    let activeCampaign: Record<string, unknown> | null = null;
+    let activeCampaignLocked = false;
+    let passwordRequired = false;
+
+    if (targetCampaignId && isValidCampaignId(targetCampaignId)) {
+      const authCheck = await isAuthorizedForCampaign(
+        req,
+        meta.id,
+        targetCampaignId,
+        updatedSession
+      );
+      passwordRequired = authCheck.passwordRequired;
+      if (!authCheck.authorized) {
+        activeCampaignLocked = true;
+      } else {
+        activeCampaign = await redisGetJson<Record<string, unknown>>(
+          wsDmCampaignKey(meta.id, targetCampaignId)
+        );
+      }
+    }
+
+    res.status(200).json({
+      authenticated: true,
+      upstashConfigured: true,
+      workspace: sanitizeWorkspaceMetaForClient(meta),
+      campaigns,
+      activeCampaignId: targetCampaignId,
+      activeMapId: session.activeMapId ?? meta.activeMapId ?? null,
+      activeCampaign,
+      activeCampaignLocked,
+      passwordRequired,
+    });
+    return;
+  }
+
+  if (req.method === 'POST') {
+    const body = req.body as {
+      action?: 'login' | 'logout' | 'set_passcode';
+      workspaceId?: string;
+      passcode?: string;
+      label?: string;
+    };
+    const action = body?.action ?? 'login';
+
+    if (action === 'logout') {
+      const token = extractWorkspaceToken(req);
+      if (token) {
+        await redisDel(wsSessionKey(token));
+      }
+      res.setHeader?.('Set-Cookie', formatSessionCookie('', 0, secure));
+      res.status(200).json({ ok: true, authenticated: false });
+      return;
+    }
+
+    if (action === 'set_passcode') {
+      const resolved = await resolveWorkspaceSession(req);
+      if (!resolved) {
+        res.status(401).json({ error: 'Workspace session required' });
+        return;
+      }
+      const nextPasscode = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
+      const updatedMeta: WorkspaceMetaRecord = {
+        ...resolved.meta,
+        passcodeHash: nextPasscode ? hashPasscodeScrypt(nextPasscode) : undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      await redisSetJson(wsMetaKey(resolved.meta.id), updatedMeta);
+      res.status(200).json({
+        ok: true,
+        workspace: sanitizeWorkspaceMetaForClient(updatedMeta),
+      });
+      return;
+    }
+
+    const rawWs = typeof body?.workspaceId === 'string' ? body.workspaceId : '';
+    const wsId = normalizeWorkspaceId(rawWs);
+    if (!isValidWorkspaceId(wsId)) {
+      res.status(400).json({
+        error:
+          'Workspace Code must be 3–48 characters (letters, numbers, hyphens, or underscores).',
+      });
+      return;
+    }
+
+    const passcode = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
+    const existingMeta = await redisGetJson<WorkspaceMetaRecord>(wsMetaKey(wsId));
+    const now = new Date().toISOString();
+    let created = false;
+    let meta: WorkspaceMetaRecord;
+
+    if (!existingMeta) {
+      created = true;
+      meta = {
+        id: wsId,
+        label:
+          typeof body?.label === 'string' && body.label.trim()
+            ? body.label.trim().slice(0, 60)
+            : wsId,
+        passcodeHash: passcode ? hashPasscodeScrypt(passcode) : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await redisSetJson(wsMetaKey(wsId), meta);
+      await redisSetJson(wsIndexKey(wsId), []);
+    } else {
+      if (existingMeta.passcodeHash) {
+        if (!passcode || !verifyPasscodeScrypt(passcode, existingMeta.passcodeHash)) {
+          res.status(401).json({
+            ok: false,
+            passcodeRequired: true,
+            error: passcode
+              ? 'Incorrect Workspace Passcode.'
+              : 'This DM Workspace requires its passcode.',
+          });
+          return;
+        }
+      }
+      meta = existingMeta;
+    }
+
+    const newToken = createOpaqueSessionToken();
+    const sessionRecord: SessionPayload = {
+      workspaceId: meta.id,
+      activeCampaignId: meta.activeCampaignId,
+      activeMapId: meta.activeMapId,
+      createdAt: now,
+      lastSeenAt: now,
+      unlockedCampaigns: [],
+    };
+    await redisSetJsonEx(wsSessionKey(newToken), sessionRecord, SESSION_TTL_SECONDS);
+    res.setHeader?.(
+      'Set-Cookie',
+      formatSessionCookie(newToken, SESSION_TTL_SECONDS, secure)
+    );
+
+    const campaigns =
+      (await redisGetJson<CampaignIndexEntry[]>(wsIndexKey(meta.id))) ?? [];
+    const targetCampaignId = meta.activeCampaignId ?? campaigns[0]?.id ?? null;
+
+    let activeCampaign: Record<string, unknown> | null = null;
+    let activeCampaignLocked = false;
+    let passwordRequired = false;
+
+    if (targetCampaignId && isValidCampaignId(targetCampaignId)) {
+      const authCheck = await isAuthorizedForCampaign(
+        req,
+        meta.id,
+        targetCampaignId,
+        sessionRecord
+      );
+      passwordRequired = authCheck.passwordRequired;
+      if (!authCheck.authorized) {
+        activeCampaignLocked = true;
+      } else {
+        activeCampaign = await redisGetJson<Record<string, unknown>>(
+          wsDmCampaignKey(meta.id, targetCampaignId)
+        );
+      }
+    }
+
+    res.status(200).json({
+      ok: true,
+      authenticated: true,
+      created,
+      sessionToken: newToken,
+      workspace: sanitizeWorkspaceMetaForClient(meta),
+      campaigns,
+      activeCampaignId: targetCampaignId,
+      activeMapId: meta.activeMapId ?? null,
+      activeCampaign,
+      activeCampaignLocked,
+      passwordRequired,
+    });
+    return;
+  }
+
+  if (req.method === 'PUT' || req.method === 'PATCH') {
+    const resolved = await resolveWorkspaceSession(req);
+    if (!resolved) {
+      res.status(401).json({ error: 'Workspace session required' });
+      return;
+    }
+
+    const body = req.body as {
+      activeCampaignId?: string;
+      activeMapId?: string;
+      label?: string;
+    };
+    const now = new Date().toISOString();
+    const nextCampaignId =
+      typeof body?.activeCampaignId === 'string' &&
+      isValidCampaignId(body.activeCampaignId)
+        ? body.activeCampaignId
+        : resolved.meta.activeCampaignId;
+    const nextMapId =
+      typeof body?.activeMapId === 'string' && body.activeMapId.length <= 80
+        ? body.activeMapId
+        : resolved.meta.activeMapId;
+
+    const updatedSession: SessionPayload = {
+      ...resolved.session,
+      activeCampaignId: nextCampaignId,
+      activeMapId: nextMapId,
+      lastSeenAt: now,
+    };
+    const updatedMeta: WorkspaceMetaRecord = {
+      ...resolved.meta,
+      label:
+        typeof body?.label === 'string' && body.label.trim()
+          ? body.label.trim().slice(0, 60)
+          : resolved.meta.label,
+      activeCampaignId: nextCampaignId,
+      activeMapId: nextMapId,
+      updatedAt: now,
+    };
+
+    await Promise.all([
+      redisSetJsonEx(
+        wsSessionKey(resolved.token),
+        updatedSession,
+        SESSION_TTL_SECONDS
+      ),
+      redisSetJson(wsMetaKey(resolved.meta.id), updatedMeta),
+    ]);
+
+    res.status(200).json({
+      ok: true,
+      workspace: sanitizeWorkspaceMetaForClient(updatedMeta),
+    });
+    return;
+  }
+
+  res.status(405).json({ error: 'Method not allowed' });
 }
 
 export async function handleCampaignIndex(
@@ -96,9 +455,17 @@ export async function handleCampaignIndex(
     return;
   }
 
+  const resolved = await resolveWorkspaceSession(req);
+  if (!resolved) {
+    res.status(401).json({ error: 'Workspace session required' });
+    return;
+  }
+
   if (req.method === 'GET') {
     const list =
-      (await redisGetJson<CampaignIndexEntry[]>(CAMPAIGN_INDEX_KEY)) ?? [];
+      (await redisGetJson<CampaignIndexEntry[]>(
+        wsIndexKey(resolved.meta.id)
+      )) ?? [];
     res.status(200).json({ campaigns: list });
     return;
   }
@@ -118,13 +485,25 @@ export async function handleCampaignDm(
     return;
   }
 
+  const resolved = await resolveWorkspaceSession(req);
+  if (!resolved) {
+    res.status(401).json({ error: 'Workspace session required' });
+    return;
+  }
+
   const campaignId = extractCampaignId(req);
   if (!campaignId) {
     res.status(400).json({ error: 'Invalid campaign ID' });
     return;
   }
 
-  const authCheck = await isAuthorizedForCampaign(req, campaignId);
+  const wsId = resolved.meta.id;
+  const authCheck = await isAuthorizedForCampaign(
+    req,
+    wsId,
+    campaignId,
+    resolved.session
+  );
 
   if (req.method === 'GET') {
     if (!authCheck.authorized) {
@@ -135,12 +514,31 @@ export async function handleCampaignDm(
       return;
     }
     const campaign = await redisGetJson<Record<string, unknown>>(
-      dmCampaignKey(campaignId)
+      wsDmCampaignKey(wsId, campaignId)
     );
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found' });
       return;
     }
+    // Record active campaign on session in Upstash Redis
+    const now = new Date().toISOString();
+    await Promise.all([
+      redisSetJsonEx(
+        wsSessionKey(resolved.token),
+        { ...resolved.session, activeCampaignId: campaignId, lastSeenAt: now },
+        SESSION_TTL_SECONDS
+      ),
+      redisSetJson(wsMetaKey(wsId), {
+        ...resolved.meta,
+        activeCampaignId: campaignId,
+        activeMapId:
+          typeof campaign.activeMapId === 'string'
+            ? campaign.activeMapId
+            : resolved.meta.activeMapId,
+        updatedAt: now,
+      }),
+    ]);
+
     res.status(200).json({
       campaign,
       passwordRequired: authCheck.passwordRequired,
@@ -172,19 +570,46 @@ export async function handleCampaignDm(
       res.status(400).json({ error: 'Invalid campaign payload' });
       return;
     }
+    const now = new Date().toISOString();
     const sanitizedRecord = {
       ...body,
       id: campaignId,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
-    await redisSetJson(dmCampaignKey(campaignId), sanitizedRecord);
-    await upsertCampaignIndex({
-      id: campaignId,
-      name: body.name.slice(0, 80),
-      updatedAt: sanitizedRecord.updatedAt,
-      mapCount: body.maps.length,
-    });
-    res.status(200).json({ ok: true, updatedAt: sanitizedRecord.updatedAt });
+
+    await Promise.all([
+      redisSetJson(wsDmCampaignKey(wsId, campaignId), sanitizedRecord),
+      upsertWorkspaceCampaignIndex(wsId, {
+        id: campaignId,
+        name: body.name.slice(0, 80),
+        updatedAt: now,
+        mapCount: body.maps.length,
+      }),
+      redisSetJsonEx(
+        wsSessionKey(resolved.token),
+        {
+          ...resolved.session,
+          activeCampaignId: campaignId,
+          activeMapId:
+            typeof body.activeMapId === 'string'
+              ? body.activeMapId
+              : resolved.session.activeMapId,
+          lastSeenAt: now,
+        },
+        SESSION_TTL_SECONDS
+      ),
+      redisSetJson(wsMetaKey(wsId), {
+        ...resolved.meta,
+        activeCampaignId: campaignId,
+        activeMapId:
+          typeof body.activeMapId === 'string'
+            ? body.activeMapId
+            : resolved.meta.activeMapId,
+        updatedAt: now,
+      }),
+    ]);
+
+    res.status(200).json({ ok: true, updatedAt: now });
     return;
   }
 
@@ -197,10 +622,10 @@ export async function handleCampaignDm(
       return;
     }
     await Promise.all([
-      redisDel(dmCampaignKey(campaignId)),
-      redisDel(playerSnapshotKey(campaignId)),
-      redisDel(dmAuthKey(campaignId)),
-      removeFromCampaignIndex(campaignId),
+      redisDel(wsDmCampaignKey(wsId, campaignId)),
+      redisDel(wsPlayerSnapshotKey(wsId, campaignId)),
+      redisDel(wsDmAuthKey(wsId, campaignId)),
+      removeFromWorkspaceCampaignIndex(wsId, campaignId),
     ]);
     res.status(200).json({ ok: true });
     return;
@@ -228,8 +653,22 @@ export async function handleCampaignPlayer(
   }
 
   if (req.method === 'GET') {
+    const rawW = extractQueryString(req, 'w');
+    let wsId = rawW ? normalizeWorkspaceId(rawW) : null;
+    if (wsId && !isValidWorkspaceId(wsId)) {
+      res.status(400).json({ error: 'Invalid workspace ID' });
+      return;
+    }
+    if (!wsId) {
+      const resolved = await resolveWorkspaceSession(req);
+      wsId = resolved?.meta.id ?? null;
+    }
+    if (!wsId) {
+      res.status(400).json({ error: 'Workspace ID required for Player View' });
+      return;
+    }
     const snapshot = await redisGetJson<Record<string, unknown>>(
-      playerSnapshotKey(campaignId)
+      wsPlayerSnapshotKey(wsId, campaignId)
     );
     if (!snapshot) {
       res.status(404).json({ error: 'Player map not published yet' });
@@ -240,7 +679,18 @@ export async function handleCampaignPlayer(
   }
 
   if (req.method === 'PUT') {
-    const authCheck = await isAuthorizedForCampaign(req, campaignId);
+    const resolved = await resolveWorkspaceSession(req);
+    if (!resolved) {
+      res.status(401).json({ error: 'Workspace session required' });
+      return;
+    }
+    const wsId = resolved.meta.id;
+    const authCheck = await isAuthorizedForCampaign(
+      req,
+      wsId,
+      campaignId,
+      resolved.session
+    );
     if (!authCheck.authorized) {
       res.status(401).json({ error: 'DM password required' });
       return;
@@ -256,10 +706,14 @@ export async function handleCampaignPlayer(
     }
     const payload = {
       ...body,
+      workspaceId: wsId,
       campaignId,
       updatedAt: new Date().toISOString(),
     };
-    await redisSetJson(playerSnapshotKey(campaignId), payload);
+    await Promise.all([
+      redisSetJson(wsPlayerSnapshotKey(wsId, campaignId), payload),
+      redisExpire(wsSessionKey(resolved.token), SESSION_TTL_SECONDS),
+    ]);
     res.status(200).json({ ok: true, updatedAt: payload.updatedAt });
     return;
   }
@@ -279,15 +733,23 @@ export async function handleCampaignAuth(
     return;
   }
 
+  const resolved = await resolveWorkspaceSession(req);
+  if (!resolved) {
+    res.status(401).json({ error: 'Workspace session required' });
+    return;
+  }
+
   const campaignId = extractCampaignId(req);
   if (!campaignId) {
     res.status(400).json({ error: 'Invalid campaign ID' });
     return;
   }
 
+  const wsId = resolved.meta.id;
+
   if (req.method === 'GET') {
     const storedAuth = await redisGetJson<{ hash: string }>(
-      dmAuthKey(campaignId)
+      wsDmAuthKey(wsId, campaignId)
     );
     res.status(200).json({ passwordSet: Boolean(storedAuth?.hash) });
     return;
@@ -301,11 +763,26 @@ export async function handleCampaignAuth(
     const action = body?.action;
     const password = typeof body?.password === 'string' ? body.password : '';
     const storedAuth = await redisGetJson<{ hash: string }>(
-      dmAuthKey(campaignId)
+      wsDmAuthKey(wsId, campaignId)
     );
+
+    const markCampaignUnlockedInSession = async () => {
+      const unlocked = new Set(resolved.session.unlockedCampaigns ?? []);
+      unlocked.add(campaignId);
+      await redisSetJsonEx(
+        wsSessionKey(resolved.token),
+        {
+          ...resolved.session,
+          unlockedCampaigns: Array.from(unlocked),
+          lastSeenAt: new Date().toISOString(),
+        },
+        SESSION_TTL_SECONDS
+      );
+    };
 
     if (action === 'verify') {
       if (!storedAuth?.hash) {
+        await markCampaignUnlockedInSession();
         res.status(200).json({
           ok: true,
           token: signDmBearerToken(campaignId),
@@ -317,6 +794,7 @@ export async function handleCampaignAuth(
         res.status(401).json({ ok: false, error: 'Incorrect DM password' });
         return;
       }
+      await markCampaignUnlockedInSession();
       res.status(200).json({
         ok: true,
         token: signDmBearerToken(campaignId),
@@ -330,17 +808,20 @@ export async function handleCampaignAuth(
         return;
       }
       if (storedAuth?.hash) {
-        const hasValidSession = verifyDmBearerToken(
-          getHeader(req, 'authorization'),
-          campaignId
+        const authCheck = await isAuthorizedForCampaign(
+          req,
+          wsId,
+          campaignId,
+          resolved.session
         );
-        if (!hasValidSession) {
+        if (!authCheck.authorized) {
           res.status(401).json({ error: 'Current DM session required to change password' });
           return;
         }
       }
       const hash = hashPasscodeScrypt(password.trim());
-      await redisSetJson(dmAuthKey(campaignId), { hash });
+      await redisSetJson(wsDmAuthKey(wsId, campaignId), { hash });
+      await markCampaignUnlockedInSession();
       res.status(200).json({
         ok: true,
         token: signDmBearerToken(campaignId),
@@ -350,16 +831,18 @@ export async function handleCampaignAuth(
 
     if (action === 'remove') {
       if (storedAuth?.hash) {
-        const hasValidSession = verifyDmBearerToken(
-          getHeader(req, 'authorization'),
-          campaignId
+        const authCheck = await isAuthorizedForCampaign(
+          req,
+          wsId,
+          campaignId,
+          resolved.session
         );
-        if (!hasValidSession) {
+        if (!authCheck.authorized) {
           res.status(401).json({ error: 'DM session required to remove password' });
           return;
         }
       }
-      await redisDel(dmAuthKey(campaignId));
+      await redisDel(wsDmAuthKey(wsId, campaignId));
       res.status(200).json({ ok: true });
       return;
     }

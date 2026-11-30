@@ -4,6 +4,7 @@ import {
   EncounterState,
   PlayerSnapshot,
   StorageBackendMode,
+  WorkspaceInfo,
 } from '../types/map';
 import { computeVisibleSquares } from './fogOfWar';
 
@@ -31,11 +32,16 @@ let playerRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 let pendingDmCampaign: CampaignData | null = null;
 let pendingPlayerSnapshot: { campaignId: string; snapshot: PlayerSnapshot } | null = null;
-let pendingRemoteDm: { campaign: CampaignData; token?: string | null } | null = null;
+let pendingRemoteDm: {
+  campaign: CampaignData;
+  dmToken?: string | null;
+  wsToken?: string | null;
+} | null = null;
 let pendingRemotePlayer: {
   campaignId: string;
   snapshot: PlayerSnapshot;
-  token?: string | null;
+  dmToken?: string | null;
+  wsToken?: string | null;
 } | null = null;
 
 function getSyncChannel(): BroadcastChannel | null {
@@ -83,11 +89,13 @@ export function buildPlayerSnapshot(
   campaignId: string,
   campaignName: string,
   encounter: EncounterState,
-  precomputedVisible?: Set<string>
+  precomputedVisible?: Set<string>,
+  workspaceId?: string
 ): PlayerSnapshot {
   const visibleSet = precomputedVisible ?? computeVisibleSquares(encounter);
   const sanitizedMap = sanitizeEncounterForPlayer(encounter, visibleSet);
   return {
+    workspaceId,
     campaignId,
     campaignName,
     updatedAt: new Date().toISOString(),
@@ -154,7 +162,6 @@ export function loadLocalCampaignIndex(): CampaignSummary[] {
   const list = readLocalCampaignIndex();
   if (list.length > 0) return list;
 
-  // Migrate legacy single-campaign key into Method 1 keyed storage
   try {
     const legacyRaw = localStorage.getItem(LEGACY_DM_CAMPAIGN_STORAGE_KEY);
     if (legacyRaw) {
@@ -171,6 +178,16 @@ export function loadLocalCampaignIndex(): CampaignSummary[] {
     // Ignore migration errors
   }
   return [];
+}
+
+export function loadAllLocalDmCampaigns(): CampaignData[] {
+  const index = loadLocalCampaignIndex();
+  const out: CampaignData[] = [];
+  for (const item of index) {
+    const camp = loadDmCampaign(item.id);
+    if (camp) out.push(camp);
+  }
+  return out;
 }
 
 function writeDmLocalNow(campaign: CampaignData): void {
@@ -263,7 +280,6 @@ export function publishPlayerSnapshot(
     campaignId,
   };
 
-  // 1. Sub-millisecond cross-tab sync via persistent BroadcastChannel
   try {
     const ch = getSyncChannel();
     ch?.postMessage({
@@ -275,7 +291,6 @@ export function publishPlayerSnapshot(
     // Ignore BroadcastChannel errors
   }
 
-  // 2. Debounced keyed localStorage write
   pendingPlayerSnapshot = { campaignId, snapshot: scopedSnapshot };
   if (playerLocalSaveTimer) {
     clearTimeout(playerLocalSaveTimer);
@@ -363,14 +378,20 @@ export function subscribePlayerSync(
   };
 }
 
-// --- Upstash Redis REST API Sync (Method 1 Keyed Namespace) ---
+// --- Upstash Redis REST API + Workspace Session Client ---
 
-function authHeaders(token?: string | null): Record<string, string> {
+function buildApiHeaders(
+  dmToken?: string | null,
+  wsToken?: string | null
+): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (dmToken) {
+    headers.Authorization = `Bearer ${dmToken}`;
+  }
+  if (wsToken) {
+    headers['X-Workspace-Session'] = wsToken;
   }
   return headers;
 }
@@ -380,7 +401,10 @@ export async function checkStorageBackend(): Promise<{
   storage: StorageBackendMode;
 }> {
   try {
-    const res = await fetch('/api/health', { cache: 'no-store' });
+    const res = await fetch('/api/health', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
     if (!res.ok) {
       return { upstashConfigured: false, storage: 'local-storage' };
     }
@@ -395,9 +419,134 @@ export async function checkStorageBackend(): Promise<{
   }
 }
 
-export async function fetchRemoteCampaignIndex(): Promise<CampaignSummary[] | null> {
+export interface WorkspaceSessionResponse {
+  authenticated: boolean;
+  upstashConfigured: boolean;
+  created?: boolean;
+  sessionToken?: string;
+  workspace?: WorkspaceInfo;
+  campaigns?: CampaignSummary[];
+  activeCampaignId?: string | null;
+  activeMapId?: string | null;
+  activeCampaign?: CampaignData | null;
+  activeCampaignLocked?: boolean;
+  passwordRequired?: boolean;
+  passcodeRequired?: boolean;
+  error?: string;
+}
+
+export async function fetchWorkspaceSession(
+  wsToken?: string | null
+): Promise<WorkspaceSessionResponse> {
   try {
-    const res = await fetch('/api/campaigns', { cache: 'no-store' });
+    const res = await fetch('/api/workspace/session', {
+      headers: buildApiHeaders(null, wsToken),
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { authenticated: false, upstashConfigured: false };
+    }
+    return (await res.json()) as WorkspaceSessionResponse;
+  } catch {
+    return { authenticated: false, upstashConfigured: false };
+  }
+}
+
+export async function loginWorkspaceSession(params: {
+  workspaceId: string;
+  passcode?: string;
+  label?: string;
+}): Promise<WorkspaceSessionResponse> {
+  try {
+    const res = await fetch('/api/workspace/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        action: 'login',
+        workspaceId: params.workspaceId,
+        passcode: params.passcode ?? '',
+        label: params.label,
+      }),
+    });
+    const data = (await res.json()) as WorkspaceSessionResponse;
+    return {
+      ...data,
+      authenticated: res.ok && Boolean(data.authenticated),
+      upstashConfigured: true,
+    };
+  } catch {
+    return {
+      authenticated: false,
+      upstashConfigured: true,
+      error: 'Network error connecting to Upstash workspace.',
+    };
+  }
+}
+
+export async function logoutWorkspaceSession(
+  wsToken?: string | null
+): Promise<void> {
+  try {
+    await fetch('/api/workspace/session', {
+      method: 'POST',
+      headers: buildApiHeaders(null, wsToken),
+      credentials: 'same-origin',
+      body: JSON.stringify({ action: 'logout' }),
+    });
+  } catch {
+    // Ignore logout failures
+  }
+}
+
+export async function updateWorkspacePasscode(
+  passcode: string,
+  wsToken?: string | null
+): Promise<{ ok: boolean; workspace?: WorkspaceInfo; error?: string }> {
+  try {
+    const res = await fetch('/api/workspace/session', {
+      method: 'POST',
+      headers: buildApiHeaders(null, wsToken),
+      credentials: 'same-origin',
+      body: JSON.stringify({ action: 'set_passcode', passcode }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      workspace?: WorkspaceInfo;
+      error?: string;
+    };
+    return { ok: res.ok && Boolean(data.ok), workspace: data.workspace, error: data.error };
+  } catch {
+    return { ok: false, error: 'Network error' };
+  }
+}
+
+export async function updateWorkspaceSessionPosition(
+  patch: { activeCampaignId?: string; activeMapId?: string; label?: string },
+  wsToken?: string | null
+): Promise<void> {
+  try {
+    await fetch('/api/workspace/session', {
+      method: 'PUT',
+      headers: buildApiHeaders(null, wsToken),
+      credentials: 'same-origin',
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    // Ignore background position sync error
+  }
+}
+
+export async function fetchRemoteCampaignIndex(
+  wsToken?: string | null
+): Promise<CampaignSummary[] | null> {
+  try {
+    const res = await fetch('/api/campaigns', {
+      headers: buildApiHeaders(null, wsToken),
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { campaigns?: CampaignSummary[] };
     return Array.isArray(data.campaigns) ? data.campaigns : [];
@@ -414,13 +563,15 @@ export type RemoteDmFetchResult =
 
 export async function fetchRemoteDmCampaign(
   campaignId: string,
-  bearerToken?: string | null
+  dmToken?: string | null,
+  wsToken?: string | null
 ): Promise<RemoteDmFetchResult> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/dm`,
       {
-        headers: authHeaders(bearerToken),
+        headers: buildApiHeaders(dmToken, wsToken),
+        credentials: 'same-origin',
         cache: 'no-store',
       }
     );
@@ -444,14 +595,18 @@ export async function fetchRemoteDmCampaign(
 
 export async function saveRemoteDmCampaignNow(
   campaign: CampaignData,
-  bearerToken?: string | null
+  dmToken?: string | null,
+  wsToken?: string | null,
+  keepalive = false
 ): Promise<{ ok: boolean; locked?: boolean }> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaign.id)}/dm`,
       {
         method: 'PUT',
-        headers: authHeaders(bearerToken),
+        headers: buildApiHeaders(dmToken, wsToken),
+        credentials: 'same-origin',
+        keepalive,
         body: JSON.stringify(campaign),
       }
     );
@@ -464,10 +619,11 @@ export async function saveRemoteDmCampaignNow(
 
 export function scheduleRemoteDmSave(
   campaign: CampaignData,
-  bearerToken?: string | null,
+  dmToken?: string | null,
+  wsToken?: string | null,
   onLocked?: () => void
 ): void {
-  pendingRemoteDm = { campaign, token: bearerToken };
+  pendingRemoteDm = { campaign, dmToken, wsToken };
   if (dmRemoteSaveTimer) {
     clearTimeout(dmRemoteSaveTimer);
     dmRemoteSaveTimer = null;
@@ -476,21 +632,27 @@ export function scheduleRemoteDmSave(
     const target = pendingRemoteDm;
     pendingRemoteDm = null;
     if (!target) return;
-    const res = await saveRemoteDmCampaignNow(target.campaign, target.token);
+    const res = await saveRemoteDmCampaignNow(
+      target.campaign,
+      target.dmToken,
+      target.wsToken
+    );
     if (res.locked && onLocked) onLocked();
-  }, 260);
+  }, 240);
 }
 
 export async function deleteRemoteCampaign(
   campaignId: string,
-  bearerToken?: string | null
+  dmToken?: string | null,
+  wsToken?: string | null
 ): Promise<{ ok: boolean; locked?: boolean }> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/dm`,
       {
         method: 'DELETE',
-        headers: authHeaders(bearerToken),
+        headers: buildApiHeaders(dmToken, wsToken),
+        credentials: 'same-origin',
       }
     );
     if (res.status === 401) return { ok: false, locked: true };
@@ -503,14 +665,18 @@ export async function deleteRemoteCampaign(
 export async function publishRemotePlayerSnapshotNow(
   campaignId: string,
   snapshot: PlayerSnapshot,
-  bearerToken?: string | null
+  dmToken?: string | null,
+  wsToken?: string | null,
+  keepalive = false
 ): Promise<boolean> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
       {
         method: 'PUT',
-        headers: authHeaders(bearerToken),
+        headers: buildApiHeaders(dmToken, wsToken),
+        credentials: 'same-origin',
+        keepalive,
         body: JSON.stringify(snapshot),
       }
     );
@@ -523,9 +689,10 @@ export async function publishRemotePlayerSnapshotNow(
 export function scheduleRemotePlayerPublish(
   campaignId: string,
   snapshot: PlayerSnapshot,
-  bearerToken?: string | null
+  dmToken?: string | null,
+  wsToken?: string | null
 ): void {
-  pendingRemotePlayer = { campaignId, snapshot, token: bearerToken };
+  pendingRemotePlayer = { campaignId, snapshot, dmToken, wsToken };
   if (playerRemoteSaveTimer) {
     clearTimeout(playerRemoteSaveTimer);
     playerRemoteSaveTimer = null;
@@ -537,18 +704,21 @@ export function scheduleRemotePlayerPublish(
     void publishRemotePlayerSnapshotNow(
       target.campaignId,
       target.snapshot,
-      target.token
+      target.dmToken,
+      target.wsToken
     );
   }, 200);
 }
 
 export async function fetchRemotePlayerSnapshot(
-  campaignId: string
+  campaignId: string,
+  workspaceId?: string | null
 ): Promise<PlayerSnapshot | null> {
   try {
+    const query = workspaceId ? `?w=${encodeURIComponent(workspaceId)}` : '';
     const res = await fetch(
-      `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
-      { cache: 'no-store' }
+      `/api/campaigns/${encodeURIComponent(campaignId)}/player${query}`,
+      { cache: 'no-store', credentials: 'same-origin' }
     );
     if (!res.ok) return null;
     const data = (await res.json()) as { snapshot?: PlayerSnapshot };
@@ -562,12 +732,17 @@ export async function fetchRemotePlayerSnapshot(
 }
 
 export async function getRemoteCampaignAuthStatus(
-  campaignId: string
+  campaignId: string,
+  wsToken?: string | null
 ): Promise<{ passwordSet: boolean } | null> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
-      { cache: 'no-store' }
+      {
+        headers: buildApiHeaders(null, wsToken),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      }
     );
     if (!res.ok) return null;
     return (await res.json()) as { passwordSet: boolean };
@@ -578,14 +753,16 @@ export async function getRemoteCampaignAuthStatus(
 
 export async function verifyRemoteCampaignAuth(
   campaignId: string,
-  password: string
+  password: string,
+  wsToken?: string | null
 ): Promise<{ ok: boolean; token?: string }> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildApiHeaders(null, wsToken),
+        credentials: 'same-origin',
         body: JSON.stringify({ action: 'verify', password }),
       }
     );
@@ -599,14 +776,16 @@ export async function verifyRemoteCampaignAuth(
 export async function setRemoteCampaignAuth(
   campaignId: string,
   password: string,
-  currentBearer?: string | null
+  currentDmBearer?: string | null,
+  wsToken?: string | null
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
       {
         method: 'POST',
-        headers: authHeaders(currentBearer),
+        headers: buildApiHeaders(currentDmBearer, wsToken),
+        credentials: 'same-origin',
         body: JSON.stringify({ action: 'set', password }),
       }
     );
@@ -623,14 +802,16 @@ export async function setRemoteCampaignAuth(
 
 export async function removeRemoteCampaignAuth(
   campaignId: string,
-  currentBearer?: string | null
+  currentDmBearer?: string | null,
+  wsToken?: string | null
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaignId)}/auth`,
       {
         method: 'POST',
-        headers: authHeaders(currentBearer),
+        headers: buildApiHeaders(currentDmBearer, wsToken),
+        credentials: 'same-origin',
         body: JSON.stringify({ action: 'remove' }),
       }
     );
@@ -674,7 +855,12 @@ export function flushPendingStorage(): void {
   if (pendingRemoteDm) {
     const target = pendingRemoteDm;
     pendingRemoteDm = null;
-    void saveRemoteDmCampaignNow(target.campaign, target.token);
+    void saveRemoteDmCampaignNow(
+      target.campaign,
+      target.dmToken,
+      target.wsToken,
+      true
+    );
   }
 
   if (playerRemoteSaveTimer) {
@@ -687,7 +873,9 @@ export function flushPendingStorage(): void {
     void publishRemotePlayerSnapshotNow(
       target.campaignId,
       target.snapshot,
-      target.token
+      target.dmToken,
+      target.wsToken,
+      true
     );
   }
 }
@@ -704,7 +892,12 @@ export interface StorageVerificationResult {
 export async function verifyStorageIntegrity(
   campaign: CampaignData,
   snapshot: PlayerSnapshot,
-  options?: { upstashConfigured?: boolean; bearerToken?: string | null }
+  options?: {
+    upstashConfigured?: boolean;
+    workspaceId?: string | null;
+    dmToken?: string | null;
+    wsToken?: string | null;
+  }
 ): Promise<StorageVerificationResult> {
   const t0 = performance.now();
   saveDmCampaign(campaign, true);
@@ -726,16 +919,21 @@ export async function verifyStorageIntegrity(
     playerParsed && playerParsed.map.id === snapshot.map.id
   );
 
-  if (options?.upstashConfigured) {
-    const dmSaved = await saveRemoteDmCampaignNow(campaign, options.bearerToken);
+  if (options?.upstashConfigured && options?.workspaceId) {
+    const dmSaved = await saveRemoteDmCampaignNow(
+      campaign,
+      options.dmToken,
+      options.wsToken
+    );
     const playerSaved = await publishRemotePlayerSnapshotNow(
       campaign.id,
       snapshot,
-      options.bearerToken
+      options.dmToken,
+      options.wsToken
     );
     const [dmLoaded, playerLoaded] = await Promise.all([
-      fetchRemoteDmCampaign(campaign.id, options.bearerToken),
-      fetchRemotePlayerSnapshot(campaign.id),
+      fetchRemoteDmCampaign(campaign.id, options.dmToken, options.wsToken),
+      fetchRemotePlayerSnapshot(campaign.id, options.workspaceId),
     ]);
     backend = 'upstash-redis';
     dmOk =
@@ -762,7 +960,8 @@ export async function verifyStorageIntegrity(
 
 export function encodePlayerShareUrl(
   snapshot: PlayerSnapshot,
-  campaignId: string
+  campaignId: string,
+  workspaceId?: string | null
 ): string {
   const json = JSON.stringify(snapshot);
   const bytes = new TextEncoder().encode(json);
@@ -775,7 +974,8 @@ export function encodePlayerShareUrl(
     .replace(/\//g, '_')
     .replace(/=+$/, '');
   const base = `${window.location.origin}${window.location.pathname}`;
-  return `${base}?mode=player&c=${encodeURIComponent(campaignId)}#player=${b64}`;
+  const wsParam = workspaceId ? `&w=${encodeURIComponent(workspaceId)}` : '';
+  return `${base}?mode=player${wsParam}&c=${encodeURIComponent(campaignId)}#player=${b64}`;
 }
 
 export function decodePlayerShareHash(): PlayerSnapshot | null {

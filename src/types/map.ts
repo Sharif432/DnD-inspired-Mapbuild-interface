@@ -94,7 +94,17 @@ export interface CampaignSummary {
 
 export type StorageBackendMode = 'upstash-redis' | 'local-storage';
 
+export interface WorkspaceInfo {
+  id: string;
+  label: string;
+  hasPasscode: boolean;
+  activeCampaignId?: string | null;
+  activeMapId?: string | null;
+  updatedAt: string;
+}
+
 export interface PlayerSnapshot {
+  workspaceId?: string;
   campaignId?: string;
   campaignName: string;
   updatedAt: string;

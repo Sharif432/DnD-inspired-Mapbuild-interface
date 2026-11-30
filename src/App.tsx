@@ -10,6 +10,7 @@ import { ExportBoardSvg } from './components/ExportBoardSvg';
 import { LeftPalette } from './components/LeftPalette';
 import { PlayerSidebar } from './components/PlayerSidebar';
 import { InspectorTab, RightInspector } from './components/RightInspector';
+import { WorkspaceModal } from './components/WorkspaceModal';
 import {
   CHECKER_CATALOG,
   CHESS_CATALOG,
@@ -32,6 +33,7 @@ import {
   TerrainType,
   ToolMode,
   ViewRole,
+  WorkspaceInfo,
   squareKey,
 } from './types/map';
 import {
@@ -45,10 +47,14 @@ import {
   fetchRemoteCampaignIndex,
   fetchRemoteDmCampaign,
   fetchRemotePlayerSnapshot,
+  fetchWorkspaceSession,
   flushPendingStorage,
+  loadAllLocalDmCampaigns,
   loadDmCampaign,
   loadLocalCampaignIndex,
   loadPlayerSnapshot,
+  loginWorkspaceSession,
+  logoutWorkspaceSession,
   publishPlayerSnapshot,
   publishRemotePlayerSnapshotNow,
   removeRemoteCampaignAuth,
@@ -61,6 +67,7 @@ import {
   setRemoteCampaignAuth,
   subscribePlayerSync,
   toCampaignSummary,
+  updateWorkspaceSessionPosition,
   verifyRemoteCampaignAuth,
   verifyStorageIntegrity,
 } from './utils/campaignStorage';
@@ -121,6 +128,10 @@ function isSafeCampaignId(id: string | null): id is string {
   return Boolean(id && /^[a-zA-Z0-9_-]{3,64}$/.test(id));
 }
 
+function isSafeWorkspaceId(id: string | null): id is string {
+  return Boolean(id && /^[a-z0-9][a-z0-9_-]{2,47}$/i.test(id));
+}
+
 function loadInitialCampaign(urlCampaignId: string | null): CampaignData {
   const stored = loadDmCampaign(urlCampaignId ?? undefined);
   if (stored) {
@@ -145,13 +156,21 @@ function detectInitialMode(): {
   role: ViewRole;
   remoteSnapshot: PlayerSnapshot | null;
   urlCampaignId: string | null;
+  urlWorkspaceId: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { role: 'dm', remoteSnapshot: null, urlCampaignId: null };
+    return {
+      role: 'dm',
+      remoteSnapshot: null,
+      urlCampaignId: null,
+      urlWorkspaceId: null,
+    };
   }
   const params = new URLSearchParams(window.location.search);
   const rawCid = params.get('c');
+  const rawWid = params.get('w');
   const urlCampaignId = isSafeCampaignId(rawCid) ? rawCid : null;
+  const urlWorkspaceId = isSafeWorkspaceId(rawWid) ? rawWid.toLowerCase() : null;
 
   const hashSnap = decodePlayerShareHash();
   if (hashSnap) {
@@ -159,12 +178,13 @@ function detectInitialMode(): {
       role: 'player',
       remoteSnapshot: hashSnap,
       urlCampaignId: hashSnap.campaignId ?? urlCampaignId,
+      urlWorkspaceId: hashSnap.workspaceId ?? urlWorkspaceId,
     };
   }
   if (params.get('mode') === 'player') {
-    return { role: 'player', remoteSnapshot: null, urlCampaignId };
+    return { role: 'player', remoteSnapshot: null, urlCampaignId, urlWorkspaceId };
   }
-  return { role: 'dm', remoteSnapshot: null, urlCampaignId };
+  return { role: 'dm', remoteSnapshot: null, urlCampaignId, urlWorkspaceId };
 }
 
 export default function App() {
@@ -185,6 +205,10 @@ export default function App() {
   });
   const [storageBackend, setStorageBackend] =
     useState<StorageBackendMode>('local-storage');
+  const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
+  const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState<boolean>(false);
+
   const [syncedSnapshot, setSyncedSnapshot] = useState<PlayerSnapshot | null>(() =>
     loadPlayerSnapshot(initialMode.urlCampaignId ?? undefined)
   );
@@ -243,6 +267,8 @@ export default function App() {
   const skipNextSaveRef = useRef<boolean>(false);
   const dmTokensRef = useRef<Record<string, string>>(dmTokens);
   dmTokensRef.current = dmTokens;
+  const wsTokenRef = useRef<string | null>(workspaceToken);
+  wsTokenRef.current = workspaceToken;
 
   const dmEncounter = useMemo(() => {
     return (
@@ -283,7 +309,7 @@ export default function App() {
     });
   }, [campaign]);
 
-  // Probe Upstash Redis backend and hydrate Method 1 campaign on startup
+  // Probe Upstash Redis backend & hydrate Redis-backed DM Workspace Session on startup
   useEffect(() => {
     let cancelled = false;
 
@@ -297,18 +323,12 @@ export default function App() {
         return;
       }
 
-      const remoteList = await fetchRemoteCampaignIndex();
-      if (cancelled) return;
-      if (remoteList && remoteList.length > 0) {
-        setCampaignIndex(remoteList);
-      }
-
-      const targetId =
-        initialMode.urlCampaignId ??
-        (remoteList && remoteList.length > 0 ? remoteList[0].id : campaign.id);
-
       if (initialMode.role === 'player' && !initialMode.remoteSnapshot) {
-        const snap = await fetchRemotePlayerSnapshot(targetId);
+        const targetCid = initialMode.urlCampaignId ?? campaign.id;
+        const snap = await fetchRemotePlayerSnapshot(
+          targetCid,
+          initialMode.urlWorkspaceId
+        );
         if (!cancelled && snap) {
           setSyncedSnapshot(snap);
         }
@@ -317,46 +337,64 @@ export default function App() {
       }
 
       if (initialMode.role === 'dm') {
-        const res = await fetchRemoteDmCampaign(
-          targetId,
-          dmTokensRef.current[targetId]
-        );
+        const sessionRes = await fetchWorkspaceSession(wsTokenRef.current);
         if (cancelled) return;
-        if (res.status === 'ok') {
+
+        if (!sessionRes.authenticated || !sessionRes.workspace) {
+          setWorkspace(null);
+          setShowWorkspaceModal(true);
+          remoteBootReadyRef.current = true;
+          return;
+        }
+
+        setWorkspace(sessionRes.workspace);
+        if (sessionRes.campaigns && sessionRes.campaigns.length > 0) {
+          setCampaignIndex(sessionRes.campaigns);
+        }
+
+        const requestedCid =
+          initialMode.urlCampaignId ??
+          sessionRes.activeCampaignId ??
+          sessionRes.campaigns?.[0]?.id ??
+          null;
+
+        if (
+          requestedCid &&
+          sessionRes.activeCampaign &&
+          sessionRes.activeCampaign.id === requestedCid
+        ) {
           skipNextSaveRef.current = true;
           const hydrated: CampaignData = {
-            ...res.campaign,
-            maps: res.campaign.maps.map(normalizeEncounter),
+            ...sessionRes.activeCampaign,
+            maps: sessionRes.activeCampaign.maps.map(normalizeEncounter),
           };
           setCampaign(hydrated);
           setActiveCampaignIdLocal(hydrated.id);
           saveDmCampaign(hydrated, true);
-          setDmPasswordSet(res.passwordRequired);
+          setDmPasswordSet(Boolean(sessionRes.passwordRequired));
           setDmLocked(false);
-        } else if (res.status === 'locked') {
-          setPendingUnlockCampaignId(targetId);
-          setDmPasswordSet(true);
-          setDmLocked(true);
-        } else if (
-          res.status === 'not_found' &&
-          (!remoteList || remoteList.length === 0)
-        ) {
-          // First-time Redis seed with initial campaign
-          await saveRemoteDmCampaignNow(campaign, dmTokensRef.current[campaign.id]);
-          const snap = buildPlayerSnapshot(
-            campaign.id,
-            campaign.name,
-            dmEncounter,
-            dmVisibleSquares
+        } else if (requestedCid) {
+          const res = await fetchRemoteDmCampaign(
+            requestedCid,
+            dmTokensRef.current[requestedCid],
+            wsTokenRef.current
           );
-          await publishRemotePlayerSnapshotNow(
-            campaign.id,
-            snap,
-            dmTokensRef.current[campaign.id]
-          );
-          const refreshed = await fetchRemoteCampaignIndex();
-          if (!cancelled && refreshed && refreshed.length > 0) {
-            setCampaignIndex(refreshed);
+          if (cancelled) return;
+          if (res.status === 'ok') {
+            skipNextSaveRef.current = true;
+            const hydrated: CampaignData = {
+              ...res.campaign,
+              maps: res.campaign.maps.map(normalizeEncounter),
+            };
+            setCampaign(hydrated);
+            setActiveCampaignIdLocal(hydrated.id);
+            saveDmCampaign(hydrated, true);
+            setDmPasswordSet(res.passwordRequired);
+            setDmLocked(false);
+          } else if (res.status === 'locked') {
+            setPendingUnlockCampaignId(requestedCid);
+            setDmPasswordSet(true);
+            setDmLocked(true);
           }
         }
       }
@@ -371,7 +409,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced DM campaign storage save (local Method 1 + Upstash Redis)
+  // Debounced DM campaign storage save (local Method 1 + Upstash Redis Workspace)
   useEffect(() => {
     if (remoteSnapshot) return;
     if (skipNextSaveRef.current) {
@@ -381,15 +419,29 @@ export default function App() {
     saveDmCampaign(campaign);
     if (
       storageBackend === 'upstash-redis' &&
+      workspace &&
       remoteBootReadyRef.current &&
       !dmLocked
     ) {
-      scheduleRemoteDmSave(campaign, dmTokens[campaign.id], () => {
-        setDmLocked(true);
-        setDmPasswordSet(true);
-      });
+      scheduleRemoteDmSave(
+        campaign,
+        dmTokens[campaign.id],
+        workspaceToken,
+        () => {
+          setDmLocked(true);
+          setDmPasswordSet(true);
+        }
+      );
     }
-  }, [campaign, dmLocked, dmTokens, remoteSnapshot, storageBackend]);
+  }, [
+    campaign,
+    dmLocked,
+    dmTokens,
+    remoteSnapshot,
+    storageBackend,
+    workspace,
+    workspaceToken,
+  ]);
 
   // Flush pending storage writes on page hide/unload so no edits are lost
   useEffect(() => {
@@ -415,11 +467,21 @@ export default function App() {
       campaign.id,
       campaign.name,
       dmEncounter,
-      dmVisibleSquares
+      dmVisibleSquares,
+      workspace?.id
     );
     publishPlayerSnapshot(campaign.id, snap);
-    if (storageBackend === 'upstash-redis' && remoteBootReadyRef.current) {
-      scheduleRemotePlayerPublish(campaign.id, snap, dmTokens[campaign.id]);
+    if (
+      storageBackend === 'upstash-redis' &&
+      workspace &&
+      remoteBootReadyRef.current
+    ) {
+      scheduleRemotePlayerPublish(
+        campaign.id,
+        snap,
+        dmTokens[campaign.id],
+        workspaceToken
+      );
     }
   }, [
     autoSyncPlayer,
@@ -432,12 +494,15 @@ export default function App() {
     remoteSnapshot,
     storageBackend,
     viewRole,
+    workspace,
+    workspaceToken,
   ]);
 
   // Listen for cross-tab Player updates AND remote Upstash Player polling when in Player View
   useEffect(() => {
     if (remoteSnapshot || viewRole !== 'player') return;
     const targetId = initialMode.urlCampaignId ?? campaign.id;
+    const targetWs = initialMode.urlWorkspaceId ?? workspace?.id ?? null;
     const unsubscribe = subscribePlayerSync(targetId, (snap) => {
       setSyncedSnapshot(snap);
     });
@@ -448,7 +513,7 @@ export default function App() {
 
     let cancelled = false;
     const pollRemote = async () => {
-      const snap = await fetchRemotePlayerSnapshot(targetId);
+      const snap = await fetchRemotePlayerSnapshot(targetId, targetWs);
       if (cancelled || !snap) return;
       setSyncedSnapshot((prev) =>
         prev?.updatedAt === snap.updatedAt ? prev : snap
@@ -465,9 +530,11 @@ export default function App() {
   }, [
     campaign.id,
     initialMode.urlCampaignId,
+    initialMode.urlWorkspaceId,
     remoteSnapshot,
     storageBackend,
     viewRole,
+    workspace?.id,
   ]);
 
   const updateActiveMap = useCallback(
@@ -970,14 +1037,151 @@ export default function App() {
     }
   };
 
-  const syncBrowserCampaignQuery = (campaignId: string) => {
+  const syncBrowserCampaignQuery = (
+    campaignId: string,
+    wsId?: string | null
+  ) => {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('c', campaignId);
+      if (wsId) url.searchParams.set('w', wsId);
       window.history.replaceState(null, '', url.toString());
     } catch {
       // Ignore URL update errors
     }
+  };
+
+  const handleUploadLocalCampaignsToWorkspace = async (
+    overrideToken?: string | null,
+    overrideWsId?: string | null
+  ) => {
+    const token = overrideToken ?? workspaceToken;
+    const wsId = overrideWsId ?? workspace?.id;
+    if (storageBackend !== 'upstash-redis' || !wsId) return;
+
+    const localCampaigns = loadAllLocalDmCampaigns();
+    const listToUpload = localCampaigns.length > 0 ? localCampaigns : [campaign];
+    let uploaded = 0;
+
+    for (const camp of listToUpload) {
+      const normCamp: CampaignData = {
+        ...camp,
+        maps: camp.maps.map(normalizeEncounter),
+      };
+      const res = await saveRemoteDmCampaignNow(normCamp, dmTokens[camp.id], token);
+      if (res.ok) {
+        uploaded += 1;
+        const activeEnc =
+          normCamp.maps.find((m) => m.id === normCamp.activeMapId) ??
+          normCamp.maps[0];
+        const snap = buildPlayerSnapshot(
+          normCamp.id,
+          normCamp.name,
+          activeEnc,
+          undefined,
+          wsId
+        );
+        await publishRemotePlayerSnapshotNow(
+          normCamp.id,
+          snap,
+          dmTokens[camp.id],
+          token
+        );
+      }
+    }
+
+    const refreshed = await fetchRemoteCampaignIndex(token);
+    if (refreshed && refreshed.length > 0) {
+      setCampaignIndex(refreshed);
+    }
+    showNotice(
+      `Uploaded ${uploaded} local ${uploaded === 1 ? 'campaign' : 'campaigns'} to "${wsId}".`
+    );
+  };
+
+  const handleConnectWorkspace = async (params: {
+    workspaceId: string;
+    passcode: string;
+    uploadLocalOnCreate: boolean;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    flushPendingStorage();
+    const res = await loginWorkspaceSession({
+      workspaceId: params.workspaceId,
+      passcode: params.passcode,
+    });
+    if (!res.authenticated || !res.workspace) {
+      return { ok: false, error: res.error ?? 'Could not open workspace.' };
+    }
+
+    const nextToken = res.sessionToken ?? null;
+    wsTokenRef.current = nextToken;
+    setWorkspaceToken(nextToken);
+    setWorkspace(res.workspace);
+    setDmTokens({});
+    setPendingUnlockCampaignId(null);
+    setStorageReport(null);
+
+    const hasRemoteCampaigns = Boolean(res.campaigns && res.campaigns.length > 0);
+
+    if ((res.created || !hasRemoteCampaigns) && params.uploadLocalOnCreate) {
+      await handleUploadLocalCampaignsToWorkspace(nextToken, res.workspace.id);
+      await updateWorkspaceSessionPosition(
+        { activeCampaignId: campaign.id, activeMapId: campaign.activeMapId },
+        nextToken
+      );
+      syncBrowserCampaignQuery(campaign.id, res.workspace.id);
+      return { ok: true };
+    }
+
+    if (res.campaigns && res.campaigns.length > 0) {
+      setCampaignIndex(res.campaigns);
+    }
+
+    if (res.activeCampaign) {
+      skipNextSaveRef.current = true;
+      const loaded: CampaignData = {
+        ...res.activeCampaign,
+        maps: res.activeCampaign.maps.map(normalizeEncounter),
+      };
+      setCampaign(loaded);
+      saveDmCampaign(loaded, true);
+      setDmPasswordSet(Boolean(res.passwordRequired));
+      setDmLocked(false);
+      syncBrowserCampaignQuery(loaded.id, res.workspace.id);
+      showNotice(`Loaded workspace "${res.workspace.id}" from Upstash Redis.`);
+    } else if (res.activeCampaignLocked && res.activeCampaignId) {
+      setPendingUnlockCampaignId(res.activeCampaignId);
+      setDmPasswordSet(true);
+      setDmLocked(true);
+      syncBrowserCampaignQuery(res.activeCampaignId, res.workspace.id);
+    } else {
+      await saveRemoteDmCampaignNow(campaign, null, nextToken);
+      const snap = buildPlayerSnapshot(
+        campaign.id,
+        campaign.name,
+        dmEncounter,
+        dmVisibleSquares,
+        res.workspace.id
+      );
+      await publishRemotePlayerSnapshotNow(campaign.id, snap, null, nextToken);
+      const refreshed = await fetchRemoteCampaignIndex(nextToken);
+      if (refreshed) setCampaignIndex(refreshed);
+      syncBrowserCampaignQuery(campaign.id, res.workspace.id);
+      showNotice(`Connected workspace "${res.workspace.id}".`);
+    }
+
+    return { ok: true };
+  };
+
+  const handleLogoutWorkspace = async () => {
+    flushPendingStorage();
+    await logoutWorkspaceSession(wsTokenRef.current);
+    wsTokenRef.current = null;
+    setWorkspaceToken(null);
+    setWorkspace(null);
+    setDmTokens({});
+    setPendingUnlockCampaignId(null);
+    showNotice('Signed out of DM Workspace.');
   };
 
   const handleSelectCampaign = async (targetId: string) => {
@@ -989,13 +1193,17 @@ export default function App() {
     setRedoStack([]);
     setStorageReport(null);
 
-    if (storageBackend === 'upstash-redis') {
-      const res = await fetchRemoteDmCampaign(targetId, dmTokens[targetId]);
+    if (storageBackend === 'upstash-redis' && workspace) {
+      const res = await fetchRemoteDmCampaign(
+        targetId,
+        dmTokens[targetId],
+        workspaceToken
+      );
       if (res.status === 'locked') {
         setPendingUnlockCampaignId(targetId);
         setDmPasswordSet(true);
         setDmLocked(true);
-        syncBrowserCampaignQuery(targetId);
+        syncBrowserCampaignQuery(targetId, workspace.id);
         return;
       }
       if (res.status === 'ok') {
@@ -1009,7 +1217,7 @@ export default function App() {
         setPendingUnlockCampaignId(null);
         setDmPasswordSet(res.passwordRequired);
         setDmLocked(false);
-        syncBrowserCampaignQuery(loaded.id);
+        syncBrowserCampaignQuery(loaded.id, workspace.id);
         showNotice(`Switched to "${loaded.name}".`);
         return;
       }
@@ -1027,7 +1235,7 @@ export default function App() {
       setPendingUnlockCampaignId(null);
       setDmPasswordSet(hasLocalDmPassword(loaded.id));
       setDmLocked(isLocalDmLocked(loaded.id));
-      syncBrowserCampaignQuery(loaded.id);
+      syncBrowserCampaignQuery(loaded.id, workspace?.id);
       showNotice(`Switched to "${loaded.name}".`);
     } else {
       showNotice('Campaign could not be loaded.');
@@ -1052,7 +1260,13 @@ export default function App() {
     skipNextSaveRef.current = true;
     setCampaign(newCamp);
     saveDmCampaign(newCamp, true);
-    const snap = buildPlayerSnapshot(newCamp.id, newCamp.name, freshMap);
+    const snap = buildPlayerSnapshot(
+      newCamp.id,
+      newCamp.name,
+      freshMap,
+      undefined,
+      workspace?.id
+    );
     publishPlayerSnapshot(newCamp.id, snap, true);
     setSyncedSnapshot(snap);
     setPendingUnlockCampaignId(null);
@@ -1063,19 +1277,23 @@ export default function App() {
     setSelectedId(null);
     setSelectedSquare(null);
     setStorageReport(null);
-    syncBrowserCampaignQuery(newCamp.id);
+    syncBrowserCampaignQuery(newCamp.id, workspace?.id);
 
-    if (storageBackend === 'upstash-redis') {
-      await saveRemoteDmCampaignNow(newCamp);
-      await publishRemotePlayerSnapshotNow(newCamp.id, snap);
+    if (storageBackend === 'upstash-redis' && workspace) {
+      await saveRemoteDmCampaignNow(newCamp, null, workspaceToken);
+      await publishRemotePlayerSnapshotNow(newCamp.id, snap, null, workspaceToken);
     }
     showNotice(`Created isolated campaign "${newCamp.name}".`);
   };
 
   const handleDeleteCampaign = async (targetId: string) => {
     if (campaignIndex.length <= 1) return;
-    if (storageBackend === 'upstash-redis') {
-      const del = await deleteRemoteCampaign(targetId, dmTokens[targetId]);
+    if (storageBackend === 'upstash-redis' && workspace) {
+      const del = await deleteRemoteCampaign(
+        targetId,
+        dmTokens[targetId],
+        workspaceToken
+      );
       if (!del.ok && del.locked) {
         showNotice('Unlock this campaign with its DM password before deleting.');
         return;
@@ -1095,17 +1313,19 @@ export default function App() {
       campaign.id,
       campaign.name,
       dmEncounter,
-      dmVisibleSquares
+      dmVisibleSquares,
+      workspace?.id
     );
     publishPlayerSnapshot(campaign.id, snap, true);
-    if (storageBackend === 'upstash-redis') {
+    if (storageBackend === 'upstash-redis' && workspace) {
       await publishRemotePlayerSnapshotNow(
         campaign.id,
         snap,
-        dmTokens[campaign.id]
+        dmTokens[campaign.id],
+        workspaceToken
       );
     }
-    const url = encodePlayerShareUrl(snap, campaign.id);
+    const url = encodePlayerShareUrl(snap, campaign.id, workspace?.id);
     try {
       await navigator.clipboard.writeText(url);
       showNotice('Copied shareable Player View link to clipboard.');
@@ -1243,15 +1463,23 @@ export default function App() {
             }
             onUnlock={async (pwd) => {
               const targetId = pendingUnlockCampaignId ?? campaign.id;
-              if (storageBackend === 'upstash-redis') {
-                const authRes = await verifyRemoteCampaignAuth(targetId, pwd);
+              if (storageBackend === 'upstash-redis' && workspace) {
+                const authRes = await verifyRemoteCampaignAuth(
+                  targetId,
+                  pwd,
+                  workspaceToken
+                );
                 if (!authRes.ok || !authRes.token) {
                   return false;
                 }
                 const nextToken = authRes.token;
                 setDmTokens((prev) => ({ ...prev, [targetId]: nextToken }));
                 if (pendingUnlockCampaignId) {
-                  const remoteRes = await fetchRemoteDmCampaign(targetId, nextToken);
+                  const remoteRes = await fetchRemoteDmCampaign(
+                    targetId,
+                    nextToken,
+                    workspaceToken
+                  );
                   if (remoteRes.status === 'ok') {
                     skipNextSaveRef.current = true;
                     const loaded: CampaignData = {
@@ -1280,7 +1508,8 @@ export default function App() {
                 campaign.id,
                 campaign.name,
                 dmEncounter,
-                dmVisibleSquares
+                dmVisibleSquares,
+                workspace?.id
               );
               publishPlayerSnapshot(campaign.id, snap, true);
               setSyncedSnapshot(snap);
@@ -1402,6 +1631,7 @@ export default function App() {
             campaign={campaign}
             campaignIndex={campaignIndex}
             storageBackend={storageBackend}
+            workspace={workspace}
             encounter={dmEncounter}
             selectedId={selectedId}
             selectedSquare={selectedSquare}
@@ -1411,6 +1641,11 @@ export default function App() {
             storageReport={storageReport}
             dmPasswordSet={dmPasswordSet}
             onChangeTab={setInspectorTab}
+            onOpenWorkspaceModal={() => setShowWorkspaceModal(true)}
+            onLogoutWorkspace={handleLogoutWorkspace}
+            onUploadLocalCampaignsToWorkspace={() =>
+              void handleUploadLocalCampaignsToWorkspace()
+            }
             onSelectCampaign={handleSelectCampaign}
             onCreateNewCampaign={handleCreateNewCampaign}
             onDeleteCampaign={handleDeleteCampaign}
@@ -1423,6 +1658,12 @@ export default function App() {
             }
             onSelectCampaignMap={(mapId) => {
               setCampaign((prev) => ({ ...prev, activeMapId: mapId }));
+              if (storageBackend === 'upstash-redis' && workspace) {
+                void updateWorkspaceSessionPosition(
+                  { activeCampaignId: campaign.id, activeMapId: mapId },
+                  workspaceToken
+                );
+              }
               setHistory([]);
               setRedoStack([]);
               setSelectedId(null);
@@ -1488,15 +1729,17 @@ export default function App() {
                 campaign.id,
                 campaign.name,
                 dmEncounter,
-                dmVisibleSquares
+                dmVisibleSquares,
+                workspace?.id
               );
               publishPlayerSnapshot(campaign.id, snap, true);
               setSyncedSnapshot(snap);
-              if (storageBackend === 'upstash-redis') {
+              if (storageBackend === 'upstash-redis' && workspace) {
                 await publishRemotePlayerSnapshotNow(
                   campaign.id,
                   snap,
-                  dmTokens[campaign.id]
+                  dmTokens[campaign.id],
+                  workspaceToken
                 );
                 showNotice('Pushed map & Fog of War to Upstash Redis.');
               } else {
@@ -1509,11 +1752,15 @@ export default function App() {
                 campaign.id,
                 campaign.name,
                 dmEncounter,
-                dmVisibleSquares
+                dmVisibleSquares,
+                workspace?.id
               );
               const res = await verifyStorageIntegrity(campaign, snap, {
-                upstashConfigured: storageBackend === 'upstash-redis',
-                bearerToken: dmTokens[campaign.id],
+                upstashConfigured:
+                  storageBackend === 'upstash-redis' && Boolean(workspace),
+                workspaceId: workspace?.id,
+                dmToken: dmTokens[campaign.id],
+                wsToken: workspaceToken,
               });
               const dmKb = (res.dmBytes / 1024).toFixed(1);
               const plKb = (res.playerBytes / 1024).toFixed(1);
@@ -1526,11 +1773,12 @@ export default function App() {
               );
             }}
             onSetDmPassword={async (pwd) => {
-              if (storageBackend === 'upstash-redis') {
+              if (storageBackend === 'upstash-redis' && workspace) {
                 const res = await setRemoteCampaignAuth(
                   campaign.id,
                   pwd,
-                  dmTokens[campaign.id]
+                  dmTokens[campaign.id],
+                  workspaceToken
                 );
                 if (!res.ok || !res.token) {
                   showNotice(res.error ?? 'Could not save Upstash DM password.');
@@ -1556,10 +1804,11 @@ export default function App() {
               setSelectedId(null);
             }}
             onRemoveDmPassword={async () => {
-              if (storageBackend === 'upstash-redis') {
+              if (storageBackend === 'upstash-redis' && workspace) {
                 const res = await removeRemoteCampaignAuth(
                   campaign.id,
-                  dmTokens[campaign.id]
+                  dmTokens[campaign.id],
+                  workspaceToken
                 );
                 if (!res.ok) {
                   showNotice(res.error ?? 'Could not remove DM password.');
@@ -1712,6 +1961,16 @@ export default function App() {
           >
             {notice}
           </div>
+        )}
+
+        {showWorkspaceModal && (
+          <WorkspaceModal
+            currentWorkspaceId={workspace?.id ?? null}
+            upstashConfigured={storageBackend === 'upstash-redis'}
+            localCampaignCount={loadAllLocalDmCampaigns().length}
+            onConnect={handleConnectWorkspace}
+            onClose={() => setShowWorkspaceModal(false)}
+          />
         )}
       </div>
 

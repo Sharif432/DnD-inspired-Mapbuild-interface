@@ -18,11 +18,13 @@ import {
   FogSettings,
   GridStyle,
   StorageBackendMode,
+  WorkspaceInfo,
   formatCoord,
   squareKey,
 } from '../types/map';
 import {
   Check,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
@@ -31,6 +33,7 @@ import {
   FileCode2,
   FileJson,
   Lock,
+  LogOut,
   Pencil,
   Plus,
   RefreshCw,
@@ -47,6 +50,7 @@ interface RightInspectorProps {
   campaign: CampaignData;
   campaignIndex: CampaignSummary[];
   storageBackend: StorageBackendMode;
+  workspace: WorkspaceInfo | null;
   encounter: EncounterState;
   selectedId: string | null;
   selectedSquare: { col: number; row: number } | null;
@@ -56,6 +60,9 @@ interface RightInspectorProps {
   storageReport: string | null;
   dmPasswordSet: boolean;
   onChangeTab: (tab: InspectorTab) => void;
+  onOpenWorkspaceModal: () => void;
+  onLogoutWorkspace: () => void;
+  onUploadLocalCampaignsToWorkspace: () => void;
   onSelectCampaign: (campaignId: string) => void;
   onCreateNewCampaign: () => void;
   onDeleteCampaign: (campaignId: string) => void;
@@ -96,6 +103,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   campaign,
   campaignIndex,
   storageBackend,
+  workspace,
   encounter,
   selectedId,
   selectedSquare,
@@ -105,6 +113,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   storageReport,
   dmPasswordSet,
   onChangeTab,
+  onOpenWorkspaceModal,
+  onLogoutWorkspace,
+  onUploadLocalCampaignsToWorkspace,
   onSelectCampaign,
   onCreateNewCampaign,
   onDeleteCampaign,
@@ -827,6 +838,78 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {activeTab === 'campaign' && (
           <div className="space-y-4">
+            {/* Option 2: DM Workspace Session across devices */}
+            <div className="p-3 rounded-lg bg-[#10141C] border border-[#262E3E] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F8FAFC] flex items-center gap-1.5">
+                  <Cloud className="w-3.5 h-3.5 text-amber-400" />
+                  <span>DM Workspace Session</span>
+                </span>
+                <span className="font-mono text-[11px] text-[#8A94A6] truncate">
+                  {storageBackend === 'upstash-redis'
+                    ? workspace
+                      ? 'Synced'
+                      : 'Not Signed In'
+                    : 'Local Browser Only'}
+                </span>
+              </div>
+
+              {storageBackend === 'upstash-redis' ? (
+                workspace ? (
+                  <div className="space-y-2">
+                    <div className="text-xs text-[#CBD5E1] flex items-center justify-between gap-2">
+                      <span className="text-[#8A94A6]">Code:</span>
+                      <span className="font-mono font-semibold text-amber-300 truncate">
+                        {workspace.id}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onOpenWorkspaceModal}
+                        className="px-2.5 py-1.5 rounded bg-[#222A3A] hover:bg-[#2C364B] text-[11px] font-medium text-[#E2E8F0] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Switch Code
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onLogoutWorkspace}
+                        className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded bg-[#171C26] border border-[#293245] hover:border-red-500/40 text-[11px] text-[#94A3B8] hover:text-red-300 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <LogOut className="w-3 h-3" />
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onUploadLocalCampaignsToWorkspace}
+                      className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded bg-[#151B26] border border-[#283244] hover:border-amber-500/50 text-[11px] font-medium text-[#CBD5E1] transition-colors cursor-pointer"
+                    >
+                      <Upload className="w-3 h-3 text-amber-400" />
+                      <span>Upload Local Browser Maps</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-[#8A94A6] leading-relaxed">
+                      Enter your DM Workspace Code to save and resume campaigns across any computer.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenWorkspaceModal}
+                      className="w-full px-3 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-[#11151C] text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Connect DM Workspace
+                    </button>
+                  </div>
+                )
+              ) : (
+                <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                  Upstash Redis is not configured in this runtime yet (<code>UPSTASH_REDIS_REST_URL</code> / <code>UPSTASH_REDIS_REST_TOKEN</code>). Data is stored in this browser only.
+                </p>
+              )}
+            </div>
+
             {/* Method 1: Keyed Namespace per Campaign */}
             <div className="p-3 rounded-lg bg-[#10141C] border border-[#262E3E] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -834,7 +917,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   Unique Campaigns
                 </span>
                 <span className="font-mono text-[11px] text-[#8A94A6] truncate">
-                  {storageBackend === 'upstash-redis'
+                  {storageBackend === 'upstash-redis' && workspace
                     ? 'Upstash Redis · Method 1'
                     : 'Local Keyed · Method 1'}
                 </span>
@@ -880,7 +963,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
 
               <div className="font-mono text-[10px] text-[#6E7A91] truncate">
-                Key: bg:campaign:{campaign.id}:dm
+                {workspace
+                  ? `Key: bg:ws:${workspace.id}:campaign:${campaign.id}:dm`
+                  : `Key: bg:campaign:${campaign.id}:dm`}
               </div>
             </div>
 
@@ -929,7 +1014,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <span>Push Sync</span>
                 </button>
                 <a
-                  href={`?mode=player&c=${encodeURIComponent(campaign.id)}`}
+                  href={
+                    workspace
+                      ? `?mode=player&w=${encodeURIComponent(workspace.id)}&c=${encodeURIComponent(campaign.id)}`
+                      : `?mode=player&c=${encodeURIComponent(campaign.id)}`
+                  }
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md bg-[#222A3A] hover:bg-[#2C364B] text-[#E2E8F0] text-xs font-medium whitespace-nowrap shrink-0 transition-colors"

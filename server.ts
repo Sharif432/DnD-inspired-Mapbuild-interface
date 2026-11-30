@@ -8,6 +8,7 @@ import {
   handleCampaignIndex,
   handleCampaignPlayer,
   handleHealth,
+  handleWorkspaceSession,
 } from './server/campaignsApi';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +23,15 @@ async function createServer() {
   app.get('/api/health', async (req, res) => {
     try {
       await handleHealth(req, res);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.all('/api/workspace/session', async (req, res) => {
+    try {
+      await handleWorkspaceSession(req, res);
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });

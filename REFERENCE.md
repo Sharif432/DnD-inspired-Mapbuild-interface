@@ -74,17 +74,19 @@ You can rename any piece or object in three ways:
 - **DM View**: Full editing controls, visible GM-secret traps, enemy HP/AC/notes, threat aura rings, and translucent fog overlay.
 - **Player View**: Strips all GM-secret traps, enemy stats, and editing tools; renders opaque fog over unexplored squares and allows players to hover coordinates and use **Measure 5ft** (`5 ft` diagonal D&D rule).
 
-### Storage & Sync Architecture (Method 1 · Keyed Namespace per Campaign)
-Every campaign gets its own unique `campaignId` and isolated Redis/local namespace so campaigns never overwrite one another:
+### Storage & Sync Architecture (Option 2 · DM Workspace + Method 1 Keyed Namespace)
+Every DM table group uses a **Workspace Code** (plus optional passcode) backed by a 30-day **Upstash Redis session** (`bg:session:<tokenHash>` + `HttpOnly` cookie), so opening the app on any computer restores your exact campaigns, active map, and DM unlock state:
 - **Upstash Redis Keys** (when `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` are set):
-  - `bg:campaigns:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
-  - `bg:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
-  - `bg:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&c=<campaignId>`)
-  - `bg:campaign:<campaignId>:auth` — salted `scrypt` DM password hash for locking DM access per campaign
-- **Local Keyed Fallback**: When Upstash Redis environment variables are not configured, Bastion Grid automatically stores each campaign under isolated `bastion-grid-campaign:<campaignId>:dm` and `bastion-grid-campaign:<campaignId>:player` keys in `localStorage`.
+  - `bg:session:<sha256(token)>` — 30-day Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
+  - `bg:ws:<workspaceId>:meta` — workspace label, optional salted `scrypt` passcode hash, and last active campaign/map
+  - `bg:ws:<workspaceId>:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
+  - `bg:ws:<workspaceId>:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
+  - `bg:ws:<workspaceId>:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&w=<workspaceId>&c=<campaignId>`)
+  - `bg:ws:<workspaceId>:campaign:<campaignId>:auth` — optional salted `scrypt` DM password hash per campaign
+- **Local Keyed Fallback & Migration**: When Upstash Redis environment variables are not configured, Bastion Grid stores campaigns in browser `localStorage`. Once Upstash is configured, use **Upload Local Browser Maps** in the **Campaign** tab to migrate local maps into your cloud workspace.
 - **Low-Latency Refresh**:
   - Same-browser tabs use a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) for sub-millisecond updates.
-  - Cross-device Player View tabs poll `/api/campaigns/<campaignId>/player` every `1.5 s` from Upstash Redis, or load directly from `#player=<base64url>` shareable links.
+  - Cross-device Player View tabs poll `/api/campaigns/<campaignId>/player?w=<workspaceId>` every `1.5 s` from Upstash Redis, or load directly from `#player=<base64url>` shareable links.
 - **Verify DM & Player Storage**: Click **Verify DM & Player Storage** in the **Campaign** tab to run a live round-trip write/read verification against Upstash Redis (or local keyed storage) and inspect payload sizes (`KB`) and latency (`ms`).
 
 ---

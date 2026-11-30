@@ -697,6 +697,10 @@ export async function handleCampaignPlayer(
   }
 
   if (req.method === 'GET') {
+    res.setHeader?.(
+      'Cache-Control',
+      'no-store, no-cache, must-revalidate, max-age=0'
+    );
     const rawW = extractQueryString(req, 'w');
     let wsId = rawW ? normalizeWorkspaceId(rawW) : null;
     if (wsId && !isValidWorkspaceId(wsId)) {
@@ -744,22 +748,51 @@ export async function handleCampaignPlayer(
       campaignName?: string;
       map?: unknown;
       visibleSquares?: unknown[];
+      revision?: number;
+      updatedAt?: string;
     }>(req);
     if (!body || !body.map || !Array.isArray(body.visibleSquares)) {
       res.status(400).json({ error: 'Invalid player snapshot payload' });
       return;
     }
+
+    const playerKey = wsPlayerSnapshotKey(wsId, campaignId);
+    const incomingRevision =
+      typeof body.revision === 'number' && Number.isFinite(body.revision)
+        ? body.revision
+        : Date.now();
+
+    const existing = await redisGetJson<{ revision?: number }>(playerKey, {
+      readOnly: true,
+    });
+    if (
+      typeof existing?.revision === 'number' &&
+      incomingRevision < existing.revision
+    ) {
+      res.status(200).json({
+        ok: true,
+        staleIgnored: true,
+        revision: existing.revision,
+      });
+      return;
+    }
+
+    const updatedAt =
+      typeof body.updatedAt === 'string' && body.updatedAt
+        ? body.updatedAt
+        : new Date().toISOString();
     const payload = {
       ...body,
       workspaceId: wsId,
       campaignId,
-      updatedAt: new Date().toISOString(),
+      revision: incomingRevision,
+      updatedAt,
     };
     await Promise.all([
-      redisSetJson(wsPlayerSnapshotKey(wsId, campaignId), payload),
+      redisSetJson(playerKey, payload),
       redisExpire(wsSessionKey(resolved.token), SESSION_TTL_SECONDS),
     ]);
-    res.status(200).json({ ok: true, updatedAt: payload.updatedAt });
+    res.status(200).json({ ok: true, updatedAt, revision: incomingRevision });
     return;
   }
 

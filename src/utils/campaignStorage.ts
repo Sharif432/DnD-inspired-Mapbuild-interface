@@ -85,6 +85,60 @@ export function sanitizeEncounterForPlayer(
   };
 }
 
+let lastSnapshotRevision = 0;
+
+function nextSnapshotRevision(): number {
+  const next = Math.max(Date.now(), lastSnapshotRevision + 1);
+  lastSnapshotRevision = next;
+  return next;
+}
+
+export function selectNewerPlayerSnapshot(
+  current: PlayerSnapshot | null,
+  incoming: PlayerSnapshot | null
+): PlayerSnapshot | null {
+  if (!incoming) return current;
+  if (!current) {
+    if (typeof incoming.revision === 'number') {
+      lastSnapshotRevision = Math.max(lastSnapshotRevision, incoming.revision);
+    }
+    return incoming;
+  }
+  if (
+    incoming.campaignId &&
+    current.campaignId &&
+    incoming.campaignId !== current.campaignId
+  ) {
+    if (typeof incoming.revision === 'number') {
+      lastSnapshotRevision = Math.max(lastSnapshotRevision, incoming.revision);
+    }
+    return incoming;
+  }
+
+  if (
+    typeof incoming.revision === 'number' &&
+    typeof current.revision === 'number'
+  ) {
+    if (incoming.revision > current.revision) {
+      lastSnapshotRevision = Math.max(lastSnapshotRevision, incoming.revision);
+      return incoming;
+    }
+    return current;
+  }
+
+  // Fallback when comparing legacy snapshots without revision
+  if (typeof incoming.revision === 'number') {
+    lastSnapshotRevision = Math.max(lastSnapshotRevision, incoming.revision);
+    return incoming;
+  }
+  const incTime = Date.parse(incoming.updatedAt);
+  const curTime = Date.parse(current.updatedAt);
+  if (Number.isFinite(incTime) && Number.isFinite(curTime)) {
+    return incTime > curTime ? incoming : current;
+  }
+  return incoming.updatedAt === current.updatedAt ? current : incoming;
+}
+
 export function buildPlayerSnapshot(
   campaignId: string,
   campaignName: string,
@@ -94,11 +148,13 @@ export function buildPlayerSnapshot(
 ): PlayerSnapshot {
   const visibleSet = precomputedVisible ?? computeVisibleSquares(encounter);
   const sanitizedMap = sanitizeEncounterForPlayer(encounter, visibleSet);
+  const revision = nextSnapshotRevision();
   return {
     workspaceId,
     campaignId,
     campaignName,
     updatedAt: new Date().toISOString(),
+    revision,
     map: sanitizedMap,
     visibleSquares: Array.from(visibleSet),
   };
@@ -751,7 +807,7 @@ export function scheduleRemotePlayerPublish(
       target.dmToken,
       target.wsToken
     );
-  }, 200);
+  }, 40);
 }
 
 export async function fetchRemotePlayerSnapshot(
@@ -759,9 +815,11 @@ export async function fetchRemotePlayerSnapshot(
   workspaceId?: string | null
 ): Promise<PlayerSnapshot | null> {
   try {
-    const query = workspaceId ? `?w=${encodeURIComponent(workspaceId)}` : '';
+    const params = new URLSearchParams();
+    if (workspaceId) params.set('w', workspaceId);
+    params.set('_ts', String(Date.now()));
     const res = await fetch(
-      `/api/campaigns/${encodeURIComponent(campaignId)}/player${query}`,
+      `/api/campaigns/${encodeURIComponent(campaignId)}/player?${params.toString()}`,
       { cache: 'no-store', credentials: 'same-origin' }
     );
     if (!res.ok) return null;

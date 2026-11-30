@@ -108,6 +108,7 @@ export interface PlayerSnapshot {
   campaignId?: string;
   campaignName: string;
   updatedAt: string;
+  revision?: number;
   map: EncounterState;
   visibleSquares: string[];
 }

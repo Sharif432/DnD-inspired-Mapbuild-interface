@@ -63,6 +63,7 @@ import {
   saveRemoteDmCampaignNow,
   scheduleRemoteDmSave,
   scheduleRemotePlayerPublish,
+  selectNewerPlayerSnapshot,
   setActiveCampaignIdLocal,
   setRemoteCampaignAuth,
   subscribePlayerSync,
@@ -338,7 +339,7 @@ export default function App() {
           initialMode.urlWorkspaceId
         );
         if (!cancelled && snap) {
-          setSyncedSnapshot(snap);
+          setSyncedSnapshot((prev) => selectNewerPlayerSnapshot(prev, snap));
         }
         remoteBootReadyRef.current = true;
         return;
@@ -511,8 +512,11 @@ export default function App() {
     if (remoteSnapshot || viewRole !== 'player') return;
     const targetId = initialMode.urlCampaignId ?? campaign.id;
     const targetWs = initialMode.urlWorkspaceId ?? workspace?.id ?? null;
+    let localUpdateGeneration = 0;
+
     const unsubscribe = subscribePlayerSync(targetId, (snap) => {
-      setSyncedSnapshot(snap);
+      localUpdateGeneration += 1;
+      setSyncedSnapshot((prev) => selectNewerPlayerSnapshot(prev, snap));
     });
 
     if (storageBackend !== 'upstash-redis') {
@@ -520,19 +524,40 @@ export default function App() {
     }
 
     let cancelled = false;
+    let pollInFlight = false;
     const pollRemote = async () => {
-      const snap = await fetchRemotePlayerSnapshot(targetId, targetWs);
-      if (cancelled || !snap) return;
-      setSyncedSnapshot((prev) =>
-        prev?.updatedAt === snap.updatedAt ? prev : snap
-      );
+      if (cancelled || pollInFlight) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      pollInFlight = true;
+      const genAtStart = localUpdateGeneration;
+      try {
+        const snap = await fetchRemotePlayerSnapshot(targetId, targetWs);
+        if (cancelled || !snap) return;
+        // Ignore stale in-flight HTTP poll if a newer BroadcastChannel push arrived meanwhile
+        if (localUpdateGeneration !== genAtStart) return;
+        setSyncedSnapshot((prev) => selectNewerPlayerSnapshot(prev, snap));
+      } finally {
+        pollInFlight = false;
+      }
     };
     void pollRemote();
-    const timer = setInterval(pollRemote, 1500);
+    const timer = setInterval(pollRemote, 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pollRemote();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
       unsubscribe();
     };
   }, [
@@ -1423,9 +1448,22 @@ export default function App() {
                     campaign.id,
                     campaign.name,
                     dmEncounter,
-                    dmVisibleSquares
+                    dmVisibleSquares,
+                    workspace?.id
                   );
                   publishPlayerSnapshot(campaign.id, snap, true);
+                  if (
+                    autoSyncPlayer &&
+                    storageBackend === 'upstash-redis' &&
+                    workspace
+                  ) {
+                    void publishRemotePlayerSnapshotNow(
+                      campaign.id,
+                      snap,
+                      dmTokens[campaign.id],
+                      workspaceToken
+                    );
+                  }
                   setSyncedSnapshot(snap);
                   if (dmPasswordSet) {
                     setLocalDmLockedState(campaign.id, true);

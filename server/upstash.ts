@@ -38,10 +38,37 @@ function getSessionSecret(): Buffer {
   return SESSION_SECRET_FALLBACK;
 }
 
+export function getStorageName(): string {
+  const raw = process.env.STORAGE_NAME?.trim().toLowerCase();
+  if (raw && /^[a-z0-9][a-z0-9_-]{1,31}$/.test(raw)) {
+    return raw;
+  }
+  return 'bastion-grid';
+}
+
+export function getUpstashCredentials(): {
+  baseUrl: string | null;
+  token: string | null;
+} {
+  const url = (
+    process.env.UPSTASH_REDIS_REST_URL?.trim() ||
+    process.env.KV_REST_API_URL?.trim() ||
+    ''
+  ).replace(/\/+$/, '');
+  const token =
+    process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+    process.env.KV_REST_API_TOKEN?.trim() ||
+    '';
+
+  if (!url || !token || !/^https?:\/\//i.test(url)) {
+    return { baseUrl: null, token: null };
+  }
+  return { baseUrl: url, token };
+}
+
 export function isUpstashConfigured(): boolean {
-  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
-  return Boolean(url && token && /^https?:\/\//i.test(url));
+  const { baseUrl, token } = getUpstashCredentials();
+  return Boolean(baseUrl && token);
 }
 
 export function isValidCampaignId(id: string): boolean {
@@ -56,30 +83,28 @@ export function isValidWorkspaceId(id: string): boolean {
   return /^[a-z0-9][a-z0-9_-]{2,47}$/.test(id);
 }
 
-// Method 1 + Workspace Namespace Keys
-export const CAMPAIGN_INDEX_KEY = 'bg:campaigns:index';
-
+// Method 1 + Workspace Namespace Keys scoped by official STORAGE_NAME
 export function wsMetaKey(workspaceId: string): string {
-  return `bg:ws:${workspaceId}:meta`;
+  return `${getStorageName()}:ws:${workspaceId}:meta`;
 }
 
 export function wsIndexKey(workspaceId: string): string {
-  return `bg:ws:${workspaceId}:index`;
+  return `${getStorageName()}:ws:${workspaceId}:index`;
 }
 
 export function wsDmCampaignKey(workspaceId: string, campaignId: string): string {
-  return `bg:ws:${workspaceId}:campaign:${campaignId}:dm`;
+  return `${getStorageName()}:ws:${workspaceId}:campaign:${campaignId}:dm`;
 }
 
 export function wsPlayerSnapshotKey(
   workspaceId: string,
   campaignId: string
 ): string {
-  return `bg:ws:${workspaceId}:campaign:${campaignId}:player`;
+  return `${getStorageName()}:ws:${workspaceId}:campaign:${campaignId}:player`;
 }
 
 export function wsDmAuthKey(workspaceId: string, campaignId: string): string {
-  return `bg:ws:${workspaceId}:campaign:${campaignId}:auth`;
+  return `${getStorageName()}:ws:${workspaceId}:campaign:${campaignId}:auth`;
 }
 
 export function hashSessionToken(rawToken: string): string {
@@ -87,7 +112,7 @@ export function hashSessionToken(rawToken: string): string {
 }
 
 export function wsSessionKey(rawToken: string): string {
-  return `bg:session:${hashSessionToken(rawToken)}`;
+  return `${getStorageName()}:session:${hashSessionToken(rawToken)}`;
 }
 
 export function createOpaqueSessionToken(): string {
@@ -97,8 +122,7 @@ export function createOpaqueSessionToken(): string {
 async function upstashCommand<T = unknown>(
   args: Array<string | number>
 ): Promise<T> {
-  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const { baseUrl, token } = getUpstashCredentials();
 
   if (!baseUrl || !token) {
     throw new Error('Upstash Redis credentials are not configured.');

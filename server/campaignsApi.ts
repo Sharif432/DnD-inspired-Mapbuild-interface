@@ -6,6 +6,7 @@ import {
   WorkspaceMetaRecord,
   createOpaqueSessionToken,
   formatSessionCookie,
+  getStorageName,
   hashPasscodeScrypt,
   isUpstashConfigured,
   isValidCampaignId,
@@ -168,6 +169,7 @@ export async function handleHealth(
     ok: true,
     storage: isUpstashConfigured() ? 'upstash-redis' : 'local-only',
     upstashConfigured: isUpstashConfigured(),
+    storageName: getStorageName(),
   });
 }
 

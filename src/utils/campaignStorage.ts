@@ -399,6 +399,7 @@ function buildApiHeaders(
 export async function checkStorageBackend(): Promise<{
   upstashConfigured: boolean;
   storage: StorageBackendMode;
+  storageName: string;
 }> {
   try {
     const res = await fetch('/api/health', {
@@ -406,16 +407,32 @@ export async function checkStorageBackend(): Promise<{
       credentials: 'same-origin',
     });
     if (!res.ok) {
-      return { upstashConfigured: false, storage: 'local-storage' };
+      return {
+        upstashConfigured: false,
+        storage: 'local-storage',
+        storageName: 'bastion-grid',
+      };
     }
-    const data = (await res.json()) as { upstashConfigured?: boolean };
+    const data = (await res.json()) as {
+      upstashConfigured?: boolean;
+      storageName?: string;
+    };
     const upstashConfigured = Boolean(data.upstashConfigured);
+    const storageName =
+      typeof data.storageName === 'string' && data.storageName.trim()
+        ? data.storageName.trim()
+        : 'bastion-grid';
     return {
       upstashConfigured,
       storage: upstashConfigured ? 'upstash-redis' : 'local-storage',
+      storageName,
     };
   } catch {
-    return { upstashConfigured: false, storage: 'local-storage' };
+    return {
+      upstashConfigured: false,
+      storage: 'local-storage',
+      storageName: 'bastion-grid',
+    };
   }
 }
 

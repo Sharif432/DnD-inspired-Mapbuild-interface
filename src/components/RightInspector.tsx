@@ -50,6 +50,7 @@ interface RightInspectorProps {
   campaign: CampaignData;
   campaignIndex: CampaignSummary[];
   storageBackend: StorageBackendMode;
+  storageName: string;
   workspace: WorkspaceInfo | null;
   encounter: EncounterState;
   selectedId: string | null;
@@ -103,6 +104,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   campaign,
   campaignIndex,
   storageBackend,
+  storageName,
   workspace,
   encounter,
   selectedId,
@@ -964,8 +966,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
               <div className="font-mono text-[10px] text-[#6E7A91] truncate">
                 {workspace
-                  ? `Key: bg:ws:${workspace.id}:campaign:${campaign.id}:dm`
-                  : `Key: bg:campaign:${campaign.id}:dm`}
+                  ? `Key: ${storageName}:ws:${workspace.id}:campaign:${campaign.id}:dm`
+                  : `Key: ${storageName}:campaign:${campaign.id}:dm`}
               </div>
             </div>
 

@@ -205,6 +205,7 @@ export default function App() {
   });
   const [storageBackend, setStorageBackend] =
     useState<StorageBackendMode>('local-storage');
+  const [storageName, setStorageName] = useState<string>('bastion-grid');
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
   const [showWorkspaceModal, setShowWorkspaceModal] = useState<boolean>(false);
@@ -317,6 +318,7 @@ export default function App() {
       const health = await checkStorageBackend();
       if (cancelled) return;
       setStorageBackend(health.storage);
+      setStorageName(health.storageName);
 
       if (!health.upstashConfigured) {
         remoteBootReadyRef.current = true;
@@ -1631,6 +1633,7 @@ export default function App() {
             campaign={campaign}
             campaignIndex={campaignIndex}
             storageBackend={storageBackend}
+            storageName={storageName}
             workspace={workspace}
             encounter={dmEncounter}
             selectedId={selectedId}

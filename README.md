@@ -1,6 +1,20 @@
-# Bastion Grid — Tactical D&D Encounter Designer Reference
+# Bastion Grid — Tactical D&D Encounter Designer
 
-**Bastion Grid** is a top-down tactical D&D encounter map designer built around chessboard grids, sculpted Staunton chess pieces for combatants, grooved checker discs for interactive objects and traps, line-of-sight Fog of War, and pixel-aligned Digital Tabletop (VTT) exports.
+**Bastion Grid** is a top-down tactical D&D encounter map designer built around chessboard grids, sculpted Staunton chess pieces for combatants, grooved checker discs for interactive objects and traps, line-of-sight Fog of War, real-time DM-to-Player sync via Upstash Redis, and pixel-aligned Digital Tabletop (VTT) exports.
+
+---
+
+## Table of Contents
+
+1. [Core Concepts](#1-core-concepts)
+2. [How to Use Bastion Grid](#2-how-to-use-bastion-grid)
+3. [Fog of War & Line of Sight](#3-fog-of-war--line-of-sight)
+4. [DM View, Player View & Upstash Storage Sync](#4-dm-view-player-view--upstash-storage-sync)
+5. [VTT Export Formats](#5-vtt-export-formats)
+6. [Keyboard Shortcuts](#6-keyboard-shortcuts)
+7. [Local Development](#7-local-development)
+8. [Environment Variables (Vercel & Upstash)](#8-environment-variables-vercel--upstash)
+9. [Publishing to GitHub & Vercel](#9-publishing-to-github--vercel)
 
 ---
 
@@ -68,23 +82,30 @@ You can rename any piece or object in three ways:
 
 ---
 
-## 4. DM View, Player View & Low-Latency Storage Sync
+## 4. DM View, Player View & Upstash Storage Sync
 
 ### DM View vs. Player View
 - **DM View**: Full editing controls, visible GM-secret traps, enemy HP/AC/notes, threat aura rings, and translucent fog overlay.
 - **Player View**: Strips all GM-secret traps, enemy stats, and editing tools; renders opaque fog over unexplored squares and allows players to hover coordinates and use **Measure 5ft** (`5 ft` diagonal D&D rule).
 
-### Storage & Sync Architecture (Option 2 · DM Workspace + Method 1 Keyed Namespace)
-Every DM table group uses a **Workspace Code** (plus optional passcode) backed by a 30-day **Upstash Redis session** (`<STORAGE_NAME>:session:<tokenHash>` + `HttpOnly` cookie), so opening the app on any computer restores your exact campaigns, active map, and DM unlock state:
-- **Upstash Redis Keys (Option 5 Hybrid: Hash + Fog/Terrain Bitsets + Gzip)** (scoped under `STORAGE_NAME="DnD-storage_upstash"` → `dnd-storage_upstash`, when `KV_REST_API_URL` & `KV_REST_API_TOKEN` or `UPSTASH_REDIS_REST_*` are set):
-  - `dnd-storage_upstash:session:<sha256(token)>` — 30-day gzipped Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
-  - `dnd-storage_upstash:ws:<workspaceId>:meta` — workspace label, optional salted `scrypt` passcode hash, and last active campaign/map
-  - `dnd-storage_upstash:ws:<workspaceId>:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
-  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>` — **Redis Hash** storing gzipped & bitset-packed fields: `meta` (campaign header), `map:<mapId>` (updated incrementally per map), `player` (sanitized Player View snapshot, read via `KV_REST_API_READ_ONLY_TOKEN` when present), and `auth` (optional salted `scrypt` DM password hash). Legacy `:dm` / `:player` / `:auth` keys are automatically read and migrated.
+### Storage & Sync Architecture (DM Workspace + Option 5 Hybrid)
+Every DM table group uses a **Workspace Code** (plus optional passcode) backed by a 30-day **Upstash Redis session** (`<STORAGE_NAME>:session:<tokenHash>` + `HttpOnly` cookie), so opening the app on any computer restores your campaigns, active map, and DM unlock state.
+
+Campaigns are stored under `STORAGE_NAME="DnD-storage_upstash"` (normalized prefix `dnd-storage_upstash`):
+
+| Redis Key | Type | Purpose |
+| :--- | :--- | :--- |
+| `dnd-storage_upstash:session:<sha256(token)>` | String (`EX` 30d, gzipped) | DM Workspace session (`workspaceId`, `activeCampaignId`, `activeMapId`, unlocked campaigns) |
+| `dnd-storage_upstash:ws:<workspaceId>:meta` | String (gzipped) | Workspace label, optional salted `scrypt` passcode hash, and last active campaign/map |
+| `dnd-storage_upstash:ws:<workspaceId>:index` | String (gzipped) | Campaign directory (`id`, `name`, `updatedAt`, `mapCount`) |
+| `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>` | **Hash** (`HSET`/`HGET`) | `meta` (campaign header), incremental `map:<mapId>`, sanitized `player` snapshot (read via `KV_REST_API_READ_ONLY_TOKEN` when present), and optional `auth` hash |
+
+- **Bitset + Nibble + Gzip Compression (`bg5:`)**: Fog of war & vision squares pack into Base64url bitsets (`expBits` / `visBits`), terrain packs into 4-bit nibbles (`terNib`), and Hash fields are gzipped (~85%+ size reduction).
+- **Backwards Compatible**: Legacy `:dm`, `:player`, and `:auth` string keys are automatically read and migrated into the Campaign Hash.
 - **Local Keyed Fallback & Migration**: When Upstash Redis environment variables are not configured, Bastion Grid stores campaigns in browser `localStorage`. Once Upstash is configured, use **Upload Local Browser Maps** in the **Campaign** tab to migrate local maps into your cloud workspace.
 - **Low-Latency Refresh**:
   - Same-browser tabs use a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) for sub-millisecond updates.
-  - Cross-device Player View tabs poll `/api/campaigns/<campaignId>/player?w=<workspaceId>` every `1.5 s` from Upstash Redis, or load directly from `#player=<base64url>` shareable links.
+  - Cross-device Player View tabs poll `/api/campaigns/<campaignId>/player?w=<workspaceId>` every `1 s` from Upstash Redis (using monotonic `revision` numbers and `Cache-Control: no-store` to prevent stale reverts), or load directly from `#player=<base64url>` shareable links.
 - **Verify DM & Player Storage**: Click **Verify DM & Player Storage** in the **Campaign** tab to run a live round-trip write/read verification against Upstash Redis (or local keyed storage) and inspect payload sizes (`KB`) and latency (`ms`).
 
 ---
@@ -113,27 +134,48 @@ Open the **VTT Export** tab (or click **Export VTT PNG** in the top bar):
 
 ---
 
-## 7. Publishing to GitHub & Vercel (with Upstash Redis)
+## 7. Local Development
+
+```bash
+npm install
+cp .env.example .env.local
+npm run dev
+```
+
+Open `http://localhost:3000`. Without Redis credentials, Bastion Grid saves safely to browser `localStorage` and lets you migrate local maps once connected to Upstash.
+
+---
+
+## 8. Environment Variables (Vercel & Upstash)
+
+Connect your Upstash Redis store (**`DnD-storage_upstash`**) in Vercel or configure these server-side variables in **Project Settings → Environment Variables** (matching `.env.local` / `vercel env pull`):
+
+| Variable | Required | Description |
+| :--- | :--- | :--- |
+| `STORAGE_NAME` | Recommended | Key namespace prefix (default: `DnD-storage_upstash`) |
+| `KV_REST_API_URL` | Yes (or `UPSTASH_REDIS_REST_URL`) | Upstash Redis REST endpoint |
+| `KV_REST_API_TOKEN` | Yes (or `UPSTASH_REDIS_REST_TOKEN`) | Upstash Redis read/write REST token |
+| `KV_REST_API_READ_ONLY_TOKEN` | Optional | Least-privilege token used for public Player View `GET` polls |
+| `KV_URL` / `REDIS_URL` | Optional | Standard Vercel Upstash TCP URLs (retained for full `.env.local` compatibility) |
+| `DM_SESSION_SECRET` | Optional | Random 32+ character secret for signing per-campaign DM unlock bearer tokens |
+
+---
+
+## 9. Publishing to GitHub & Vercel
 
 1. **Create an Upstash Redis Database**:
-   - Create a free Redis database in [Upstash Console](https://console.upstash.com/) and copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+   - Create a Redis database in [Upstash Console](https://console.upstash.com/) or link **`DnD-storage_upstash`** through the Vercel Marketplace.
 2. **Initialize Git & Push to GitHub**:
    ```bash
    git init
    git add .
-   git commit -m "Bastion Grid with Upstash Redis Method 1 campaign storage"
+   git commit -m "Bastion Grid with Upstash Redis Option 5 storage"
    git branch -M main
    git remote add origin https://github.com/<your-username>/<your-repo>.git
    git push -u origin main
    ```
+   (`README.md` renders automatically on your GitHub repository home page.)
 3. **Deploy to Vercel**:
    - Connect your GitHub repository in [Vercel](https://vercel.com/new) (or run `npx vercel --prod`).
-   - Connect the Vercel Upstash store (**`DnD-storage_upstash`**) or add Environment Variables in Vercel **Project Settings → Environment Variables** (matching `.env.local` / `vercel env pull`):
-     - `STORAGE_NAME` (`DnD-storage_upstash` — official Upstash Redis storage key namespace)
-     - `KV_REST_API_URL` (or `UPSTASH_REDIS_REST_URL`)
-     - `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_TOKEN`)
-     - `KV_REST_API_READ_ONLY_TOKEN` (optional read-only token used by public Player View `GET` polls)
-     - `KV_URL` / `REDIS_URL` (standard Vercel Upstash TCP vars, kept in `.env` / `.env.local` structure if needed)
-     - `DM_SESSION_SECRET` (any random 32+ character string used to sign DM session tokens)
-   - Vercel automatically builds Vite (`npm run build` → `dist`), serves serverless routes under `/api/campaigns/*`, and applies `vercel.json`.
-
+   - Attach your **`DnD-storage_upstash`** store or configure the environment variables above.
+   - Vercel automatically builds Vite (`npm run build` → `dist`), serves serverless routes under `/api/health`, `/api/workspace/session`, and `/api/campaigns/*`, and applies `vercel.json`.

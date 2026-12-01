@@ -76,13 +76,11 @@ You can rename any piece or object in three ways:
 
 ### Storage & Sync Architecture (Option 2 · DM Workspace + Method 1 Keyed Namespace)
 Every DM table group uses a **Workspace Code** (plus optional passcode) backed by a 30-day **Upstash Redis session** (`<STORAGE_NAME>:session:<tokenHash>` + `HttpOnly` cookie), so opening the app on any computer restores your exact campaigns, active map, and DM unlock state:
-- **Upstash Redis Keys** (scoped under `STORAGE_NAME="DnD-storage_upstash"` → `dnd-storage_upstash`, when `KV_REST_API_URL` & `KV_REST_API_TOKEN` or `UPSTASH_REDIS_REST_*` are set):
-  - `dnd-storage_upstash:session:<sha256(token)>` — 30-day Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
+- **Upstash Redis Keys (Option 5 Hybrid: Hash + Fog/Terrain Bitsets + Gzip)** (scoped under `STORAGE_NAME="DnD-storage_upstash"` → `dnd-storage_upstash`, when `KV_REST_API_URL` & `KV_REST_API_TOKEN` or `UPSTASH_REDIS_REST_*` are set):
+  - `dnd-storage_upstash:session:<sha256(token)>` — 30-day gzipped Redis session tracking active `workspaceId`, `activeCampaignId`, `activeMapId`, and unlocked campaigns
   - `dnd-storage_upstash:ws:<workspaceId>:meta` — workspace label, optional salted `scrypt` passcode hash, and last active campaign/map
   - `dnd-storage_upstash:ws:<workspaceId>:index` — campaign directory (`id`, `name`, `updatedAt`, `mapCount`)
-  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:dm` — full DM campaign state (maps, traps, hidden checkers, enemy stats)
-  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:player` — sanitized Player View snapshot (`?mode=player&w=<workspaceId>&c=<campaignId>`, read via `KV_REST_API_READ_ONLY_TOKEN` when present)
-  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>:auth` — optional salted `scrypt` DM password hash per campaign
+  - `dnd-storage_upstash:ws:<workspaceId>:campaign:<campaignId>` — **Redis Hash** storing gzipped & bitset-packed fields: `meta` (campaign header), `map:<mapId>` (updated incrementally per map), `player` (sanitized Player View snapshot, read via `KV_REST_API_READ_ONLY_TOKEN` when present), and `auth` (optional salted `scrypt` DM password hash). Legacy `:dm` / `:player` / `:auth` keys are automatically read and migrated.
 - **Local Keyed Fallback & Migration**: When Upstash Redis environment variables are not configured, Bastion Grid stores campaigns in browser `localStorage`. Once Upstash is configured, use **Upload Local Browser Maps** in the **Campaign** tab to migrate local maps into your cloud workspace.
 - **Low-Latency Refresh**:
   - Same-browser tabs use a **persistent `BroadcastChannel`** (`bastion-grid-campaign-sync`) for sub-millisecond updates.

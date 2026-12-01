@@ -18,11 +18,16 @@ import {
   redisDel,
   redisExpire,
   redisGetJson,
+  redisHDelFields,
+  redisHGetAllJson,
+  redisHGetJson,
+  redisHSetJsonFields,
   redisSetJson,
   redisSetJsonEx,
   signDmBearerToken,
   verifyDmBearerToken,
   verifyPasscodeScrypt,
+  wsCampaignHashKey,
   wsDmAuthKey,
   wsDmCampaignKey,
   wsIndexKey,
@@ -30,6 +35,12 @@ import {
   wsPlayerSnapshotKey,
   wsSessionKey,
 } from './upstash.js';
+import {
+  packEncounterRecord,
+  packPlayerSnapshotRecord,
+  unpackEncounterRecord,
+  unpackPlayerSnapshotRecord,
+} from './redisCodec.js';
 
 export interface ApiRequestLike {
   method?: string;
@@ -129,15 +140,179 @@ async function resolveWorkspaceSession(req: ApiRequestLike): Promise<{
   return { token, session, meta };
 }
 
+interface CampaignHashMeta {
+  id: string;
+  name: string;
+  updatedAt: string;
+  activeMapId: string;
+  mapIds: string[];
+}
+
+async function loadCampaignAuthHash(
+  workspaceId: string,
+  campaignId: string
+): Promise<{ hash: string } | null> {
+  const hashKey = wsCampaignHashKey(workspaceId, campaignId);
+  const fromHash = await redisHGetJson<{ hash: string }>(hashKey, 'auth');
+  if (fromHash?.hash) return fromHash;
+
+  const legacy = await redisGetJson<{ hash: string }>(
+    wsDmAuthKey(workspaceId, campaignId)
+  );
+  if (legacy?.hash) {
+    // Opportunistically migrate auth into Campaign Hash
+    await redisHSetJsonFields(hashKey, { auth: legacy }).catch(() => {});
+    return legacy;
+  }
+  return null;
+}
+
+async function loadCampaignFromRedis(
+  workspaceId: string,
+  campaignId: string
+): Promise<Record<string, unknown> | null> {
+  const hashKey = wsCampaignHashKey(workspaceId, campaignId);
+  const fields = await redisHGetAllJson(hashKey);
+
+  if (fields && fields.meta && typeof fields.meta === 'object') {
+    const meta = fields.meta as Partial<CampaignHashMeta>;
+    const orderedIds = Array.isArray(meta.mapIds)
+      ? meta.mapIds.filter((x): x is string => typeof x === 'string')
+      : [];
+    const seen = new Set<string>();
+    const maps: Array<Record<string, unknown>> = [];
+
+    for (const mapId of orderedIds) {
+      const rawMap = fields[`map:${mapId}`];
+      if (rawMap && typeof rawMap === 'object') {
+        maps.push(unpackEncounterRecord(rawMap as Record<string, unknown>));
+        seen.add(mapId);
+      }
+    }
+    for (const [k, val] of Object.entries(fields)) {
+      if (!k.startsWith('map:')) continue;
+      const mapId = k.slice(4);
+      if (seen.has(mapId) || !val || typeof val !== 'object') continue;
+      maps.push(unpackEncounterRecord(val as Record<string, unknown>));
+    }
+
+    if (maps.length > 0) {
+      return {
+        id: meta.id || campaignId,
+        name: meta.name || 'Campaign',
+        updatedAt: meta.updatedAt || new Date().toISOString(),
+        activeMapId:
+          meta.activeMapId || (maps[0].id as string | undefined) || '',
+        maps,
+      };
+    }
+  }
+
+  // Legacy fallback for existing string-based campaigns
+  const legacy = await redisGetJson<Record<string, unknown>>(
+    wsDmCampaignKey(workspaceId, campaignId)
+  );
+  if (!legacy) return null;
+
+  const rawMaps = Array.isArray(legacy.maps) ? legacy.maps : [];
+  const maps = rawMaps
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .map((m) => unpackEncounterRecord(m));
+
+  const normalized: Record<string, unknown> = {
+    ...legacy,
+    id: campaignId,
+    maps,
+  };
+
+  // Lazily migrate legacy string campaign into Option 5 Redis Hash
+  if (maps.length > 0) {
+    await saveCampaignToRedis(workspaceId, {
+      id: campaignId,
+      name: typeof legacy.name === 'string' ? legacy.name : 'Campaign',
+      updatedAt:
+        typeof legacy.updatedAt === 'string'
+          ? legacy.updatedAt
+          : new Date().toISOString(),
+      activeMapId:
+        typeof legacy.activeMapId === 'string'
+          ? legacy.activeMapId
+          : String(maps[0].id ?? ''),
+      maps,
+    }).catch(() => {});
+  }
+
+  return normalized;
+}
+
+async function saveCampaignToRedis(
+  workspaceId: string,
+  payload: {
+    id: string;
+    name: string;
+    updatedAt: string;
+    activeMapId: string;
+    maps: Array<Record<string, unknown>>;
+    allMapIds?: string[];
+    partialMaps?: boolean;
+  }
+): Promise<{ storedBytes: number; needsFullSync?: boolean; mapCount: number }> {
+  const hashKey = wsCampaignHashKey(workspaceId, payload.id);
+  const existingMeta = await redisHGetJson<CampaignHashMeta>(hashKey, 'meta');
+
+  if (payload.partialMaps && !existingMeta) {
+    return { storedBytes: 0, needsFullSync: true, mapCount: 0 };
+  }
+
+  const providedMapIds = payload.maps
+    .map((m) => (typeof m.id === 'string' ? m.id : ''))
+    .filter(Boolean);
+  const allMapIds =
+    Array.isArray(payload.allMapIds) && payload.allMapIds.length > 0
+      ? payload.allMapIds.filter((x): x is string => typeof x === 'string')
+      : providedMapIds;
+
+  const activeMapId =
+    payload.activeMapId || allMapIds[0] || providedMapIds[0] || '';
+
+  const meta: CampaignHashMeta = {
+    id: payload.id,
+    name: payload.name,
+    updatedAt: payload.updatedAt,
+    activeMapId,
+    mapIds: allMapIds,
+  };
+
+  const fields: Record<string, unknown> = { meta };
+  for (const m of payload.maps) {
+    const mapId = typeof m.id === 'string' ? m.id : '';
+    if (!mapId) continue;
+    fields[`map:${mapId}`] = packEncounterRecord(m);
+  }
+
+  const storedBytes = await redisHSetJsonFields(hashKey, fields);
+
+  // Clean up any removed maps from the Hash
+  if (existingMeta && Array.isArray(existingMeta.mapIds)) {
+    const keepSet = new Set(allMapIds);
+    const removedFields = existingMeta.mapIds
+      .filter((id) => id && !keepSet.has(id))
+      .map((id) => `map:${id}`);
+    if (removedFields.length > 0) {
+      await redisHDelFields(hashKey, removedFields);
+    }
+  }
+
+  return { storedBytes, mapCount: allMapIds.length };
+}
+
 async function isAuthorizedForCampaign(
   req: ApiRequestLike,
   workspaceId: string,
   campaignId: string,
   session: SessionPayload
 ): Promise<{ authorized: boolean; passwordRequired: boolean }> {
-  const storedAuth = await redisGetJson<{ hash: string }>(
-    wsDmAuthKey(workspaceId, campaignId)
-  );
+  const storedAuth = await loadCampaignAuthHash(workspaceId, campaignId);
   if (!storedAuth?.hash) {
     return { authorized: true, passwordRequired: false };
   }
@@ -202,6 +377,7 @@ export async function handleHealth(
     storage: configured ? 'upstash-redis' : 'local-only',
     upstashConfigured: configured,
     storageName: getStorageName(),
+    storageFormat: 'hash-bitset-gzip-v5',
     pingOk,
     pingError,
     missingVars: diag.missingVars,
@@ -262,9 +438,7 @@ export async function handleWorkspaceSession(
       if (!authCheck.authorized) {
         activeCampaignLocked = true;
       } else {
-        activeCampaign = await redisGetJson<Record<string, unknown>>(
-          wsDmCampaignKey(meta.id, targetCampaignId)
-        );
+        activeCampaign = await loadCampaignFromRedis(meta.id, targetCampaignId);
       }
     }
 
@@ -405,9 +579,7 @@ export async function handleWorkspaceSession(
       if (!authCheck.authorized) {
         activeCampaignLocked = true;
       } else {
-        activeCampaign = await redisGetJson<Record<string, unknown>>(
-          wsDmCampaignKey(meta.id, targetCampaignId)
-        );
+        activeCampaign = await loadCampaignFromRedis(meta.id, targetCampaignId);
       }
     }
 
@@ -557,9 +729,7 @@ export async function handleCampaignDm(
       });
       return;
     }
-    const campaign = await redisGetJson<Record<string, unknown>>(
-      wsDmCampaignKey(wsId, campaignId)
-    );
+    const campaign = await loadCampaignFromRedis(wsId, campaignId);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found' });
       return;
@@ -603,31 +773,45 @@ export async function handleCampaignDm(
       name?: string;
       updatedAt?: string;
       activeMapId?: string;
-      maps?: unknown[];
+      maps?: Array<Record<string, unknown>>;
+      allMapIds?: string[];
+      partialMaps?: boolean;
     }>(req);
     if (
       !body ||
       typeof body.name !== 'string' ||
       !Array.isArray(body.maps) ||
-      body.maps.length === 0
+      (body.maps.length === 0 && !body.partialMaps)
     ) {
       res.status(400).json({ error: 'Invalid campaign payload' });
       return;
     }
     const now = new Date().toISOString();
-    const sanitizedRecord = {
-      ...body,
+    const saveResult = await saveCampaignToRedis(wsId, {
       id: campaignId,
+      name: body.name,
       updatedAt: now,
-    };
+      activeMapId:
+        typeof body.activeMapId === 'string' ? body.activeMapId : '',
+      maps: body.maps,
+      allMapIds: body.allMapIds,
+      partialMaps: Boolean(body.partialMaps),
+    });
+
+    if (saveResult.needsFullSync) {
+      res.status(409).json({
+        error: 'Full campaign sync required to initialize Hash',
+        needsFullSync: true,
+      });
+      return;
+    }
 
     await Promise.all([
-      redisSetJson(wsDmCampaignKey(wsId, campaignId), sanitizedRecord),
       upsertWorkspaceCampaignIndex(wsId, {
         id: campaignId,
         name: body.name.slice(0, 80),
         updatedAt: now,
-        mapCount: body.maps.length,
+        mapCount: saveResult.mapCount,
       }),
       redisSetJsonEx(
         wsSessionKey(resolved.token),
@@ -653,7 +837,11 @@ export async function handleCampaignDm(
       }),
     ]);
 
-    res.status(200).json({ ok: true, updatedAt: now });
+    res.status(200).json({
+      ok: true,
+      updatedAt: now,
+      storedBytes: saveResult.storedBytes,
+    });
     return;
   }
 
@@ -666,9 +854,12 @@ export async function handleCampaignDm(
       return;
     }
     await Promise.all([
-      redisDel(wsDmCampaignKey(wsId, campaignId)),
-      redisDel(wsPlayerSnapshotKey(wsId, campaignId)),
-      redisDel(wsDmAuthKey(wsId, campaignId)),
+      redisDel(
+        wsCampaignHashKey(wsId, campaignId),
+        wsDmCampaignKey(wsId, campaignId),
+        wsPlayerSnapshotKey(wsId, campaignId),
+        wsDmAuthKey(wsId, campaignId)
+      ),
       removeFromWorkspaceCampaignIndex(wsId, campaignId),
     ]);
     res.status(200).json({ ok: true });
@@ -715,14 +906,23 @@ export async function handleCampaignPlayer(
       res.status(400).json({ error: 'Workspace ID required for Player View' });
       return;
     }
-    const snapshot = await redisGetJson<Record<string, unknown>>(
-      wsPlayerSnapshotKey(wsId, campaignId),
+    const hashKey = wsCampaignHashKey(wsId, campaignId);
+    let rawSnapshot = await redisHGetJson<Record<string, unknown>>(
+      hashKey,
+      'player',
       { readOnly: true }
     );
-    if (!snapshot) {
+    if (!rawSnapshot) {
+      rawSnapshot = await redisGetJson<Record<string, unknown>>(
+        wsPlayerSnapshotKey(wsId, campaignId),
+        { readOnly: true }
+      );
+    }
+    if (!rawSnapshot) {
       res.status(404).json({ error: 'Player map not published yet' });
       return;
     }
+    const snapshot = unpackPlayerSnapshotRecord(rawSnapshot);
     res.status(200).json({ snapshot });
     return;
   }
@@ -756,15 +956,20 @@ export async function handleCampaignPlayer(
       return;
     }
 
-    const playerKey = wsPlayerSnapshotKey(wsId, campaignId);
+    const hashKey = wsCampaignHashKey(wsId, campaignId);
     const incomingRevision =
       typeof body.revision === 'number' && Number.isFinite(body.revision)
         ? body.revision
         : Date.now();
 
-    const existing = await redisGetJson<{ revision?: number }>(playerKey, {
-      readOnly: true,
-    });
+    const existing =
+      (await redisHGetJson<{ revision?: number }>(hashKey, 'player', {
+        readOnly: true,
+      })) ??
+      (await redisGetJson<{ revision?: number }>(
+        wsPlayerSnapshotKey(wsId, campaignId),
+        { readOnly: true }
+      ));
     if (
       typeof existing?.revision === 'number' &&
       incomingRevision < existing.revision
@@ -781,18 +986,23 @@ export async function handleCampaignPlayer(
       typeof body.updatedAt === 'string' && body.updatedAt
         ? body.updatedAt
         : new Date().toISOString();
-    const payload = {
+    const packedPayload = packPlayerSnapshotRecord({
       ...body,
       workspaceId: wsId,
       campaignId,
       revision: incomingRevision,
       updatedAt,
-    };
-    await Promise.all([
-      redisSetJson(playerKey, payload),
+    });
+    const [storedBytes] = await Promise.all([
+      redisHSetJsonFields(hashKey, { player: packedPayload }),
       redisExpire(wsSessionKey(resolved.token), SESSION_TTL_SECONDS),
     ]);
-    res.status(200).json({ ok: true, updatedAt, revision: incomingRevision });
+    res.status(200).json({
+      ok: true,
+      updatedAt,
+      revision: incomingRevision,
+      storedBytes,
+    });
     return;
   }
 
@@ -826,9 +1036,7 @@ export async function handleCampaignAuth(
   const wsId = resolved.meta.id;
 
   if (req.method === 'GET') {
-    const storedAuth = await redisGetJson<{ hash: string }>(
-      wsDmAuthKey(wsId, campaignId)
-    );
+    const storedAuth = await loadCampaignAuthHash(wsId, campaignId);
     res.status(200).json({ passwordSet: Boolean(storedAuth?.hash) });
     return;
   }
@@ -841,9 +1049,7 @@ export async function handleCampaignAuth(
       }>(req) ?? {};
     const action = body?.action;
     const password = typeof body?.password === 'string' ? body.password : '';
-    const storedAuth = await redisGetJson<{ hash: string }>(
-      wsDmAuthKey(wsId, campaignId)
-    );
+    const storedAuth = await loadCampaignAuthHash(wsId, campaignId);
 
     const markCampaignUnlockedInSession = async () => {
       const unlocked = new Set(resolved.session.unlockedCampaigns ?? []);
@@ -899,7 +1105,12 @@ export async function handleCampaignAuth(
         }
       }
       const hash = hashPasscodeScrypt(password.trim());
-      await redisSetJson(wsDmAuthKey(wsId, campaignId), { hash });
+      await Promise.all([
+        redisHSetJsonFields(wsCampaignHashKey(wsId, campaignId), {
+          auth: { hash },
+        }),
+        redisDel(wsDmAuthKey(wsId, campaignId)),
+      ]);
       await markCampaignUnlockedInSession();
       res.status(200).json({
         ok: true,
@@ -921,7 +1132,10 @@ export async function handleCampaignAuth(
           return;
         }
       }
-      await redisDel(wsDmAuthKey(wsId, campaignId));
+      await Promise.all([
+        redisHDelFields(wsCampaignHashKey(wsId, campaignId), ['auth']),
+        redisDel(wsDmAuthKey(wsId, campaignId)),
+      ]);
       res.status(200).json({ ok: true });
       return;
     }

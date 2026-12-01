@@ -1851,13 +1851,28 @@ export default function App() {
                 dmToken: dmTokens[campaign.id],
                 wsToken: workspaceToken,
               });
-              const dmKb = (res.dmBytes / 1024).toFixed(1);
-              const plKb = (res.playerBytes / 1024).toFixed(1);
+              const dmKb = (
+                (res.remoteDmBytes ?? res.dmBytes) / 1024
+              ).toFixed(1);
+              const plKb = (
+                (res.remotePlayerBytes ?? res.playerBytes) / 1024
+              ).toFixed(1);
               const tag =
-                res.backend === 'upstash-redis' ? 'Upstash Redis' : 'Local Keyed';
+                res.backend === 'upstash-redis'
+                  ? 'Upstash Hash (Option 5)'
+                  : 'Local Keyed';
+              const savedPct =
+                res.backend === 'upstash-redis' &&
+                res.remoteDmBytes &&
+                res.dmBytes > 0
+                  ? Math.max(
+                      0,
+                      Math.round((1 - res.remoteDmBytes / res.dmBytes) * 100)
+                    )
+                  : null;
               setStorageReport(
                 res.dmVerified && res.playerVerified
-                  ? `${tag} Verified · DM ${dmKb} KB · Player ${plKb} KB · ${res.roundTripMs} ms`
+                  ? `${tag} · DM ${dmKb} KB${savedPct !== null ? ` (-${savedPct}%)` : ''} · Player ${plKb} KB · ${res.roundTripMs} ms`
                   : 'Storage verification failed'
               );
             }}

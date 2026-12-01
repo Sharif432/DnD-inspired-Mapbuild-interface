@@ -43,6 +43,7 @@ let pendingRemotePlayer: {
   dmToken?: string | null;
   wsToken?: string | null;
 } | null = null;
+const lastSyncedMapRefsByCampaign = new Map<string, Map<string, EncounterState>>();
 
 function getSyncChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -693,25 +694,82 @@ export async function fetchRemoteDmCampaign(
   }
 }
 
+function recordSyncedMapRefs(campaign: CampaignData): void {
+  lastSyncedMapRefsByCampaign.set(
+    campaign.id,
+    new Map(campaign.maps.map((m) => [m.id, m]))
+  );
+}
+
+function buildIncrementalCampaignBody(campaign: CampaignData): {
+  body: Record<string, unknown>;
+  isPartial: boolean;
+} {
+  const prevRefs = lastSyncedMapRefsByCampaign.get(campaign.id);
+  if (!prevRefs || prevRefs.size === 0 || campaign.maps.length <= 1) {
+    return { body: campaign as unknown as Record<string, unknown>, isPartial: false };
+  }
+  const dirtyMaps = campaign.maps.filter((m) => prevRefs.get(m.id) !== m);
+  if (dirtyMaps.length === campaign.maps.length) {
+    return { body: campaign as unknown as Record<string, unknown>, isPartial: false };
+  }
+  return {
+    isPartial: true,
+    body: {
+      id: campaign.id,
+      name: campaign.name,
+      updatedAt: campaign.updatedAt,
+      activeMapId: campaign.activeMapId,
+      allMapIds: campaign.maps.map((m) => m.id),
+      maps: dirtyMaps,
+      partialMaps: true,
+    },
+  };
+}
+
 export async function saveRemoteDmCampaignNow(
   campaign: CampaignData,
   dmToken?: string | null,
   wsToken?: string | null,
-  keepalive = false
-): Promise<{ ok: boolean; locked?: boolean }> {
+  keepalive = false,
+  incremental = false
+): Promise<{ ok: boolean; locked?: boolean; storedBytes?: number }> {
   try {
-    const res = await fetch(
+    const prepared = incremental
+      ? buildIncrementalCampaignBody(campaign)
+      : { body: campaign as unknown as Record<string, unknown>, isPartial: false };
+
+    let res = await fetch(
       `/api/campaigns/${encodeURIComponent(campaign.id)}/dm`,
       {
         method: 'PUT',
         headers: buildApiHeaders(dmToken, wsToken),
         credentials: 'same-origin',
         keepalive,
-        body: JSON.stringify(campaign),
+        body: JSON.stringify(prepared.body),
       }
     );
+
+    if (res.status === 409 && prepared.isPartial) {
+      res = await fetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/dm`,
+        {
+          method: 'PUT',
+          headers: buildApiHeaders(dmToken, wsToken),
+          credentials: 'same-origin',
+          keepalive,
+          body: JSON.stringify(campaign),
+        }
+      );
+    }
+
     if (res.status === 401) return { ok: false, locked: true };
-    return { ok: res.ok };
+    if (!res.ok) return { ok: false };
+    recordSyncedMapRefs(campaign);
+    const data = (await res.json().catch(() => ({}))) as {
+      storedBytes?: number;
+    };
+    return { ok: true, storedBytes: data.storedBytes };
   } catch {
     return { ok: false };
   }
@@ -735,7 +793,9 @@ export function scheduleRemoteDmSave(
     const res = await saveRemoteDmCampaignNow(
       target.campaign,
       target.dmToken,
-      target.wsToken
+      target.wsToken,
+      false,
+      true
     );
     if (res.locked && onLocked) onLocked();
   }, 240);
@@ -756,7 +816,38 @@ export async function deleteRemoteCampaign(
       }
     );
     if (res.status === 401) return { ok: false, locked: true };
+    if (res.ok) {
+      lastSyncedMapRefsByCampaign.delete(campaignId);
+    }
     return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function publishRemotePlayerSnapshotDetailed(
+  campaignId: string,
+  snapshot: PlayerSnapshot,
+  dmToken?: string | null,
+  wsToken?: string | null,
+  keepalive = false
+): Promise<{ ok: boolean; storedBytes?: number }> {
+  try {
+    const res = await fetch(
+      `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
+      {
+        method: 'PUT',
+        headers: buildApiHeaders(dmToken, wsToken),
+        credentials: 'same-origin',
+        keepalive,
+        body: JSON.stringify(snapshot),
+      }
+    );
+    if (!res.ok) return { ok: false };
+    const data = (await res.json().catch(() => ({}))) as {
+      storedBytes?: number;
+    };
+    return { ok: true, storedBytes: data.storedBytes };
   } catch {
     return { ok: false };
   }
@@ -769,21 +860,14 @@ export async function publishRemotePlayerSnapshotNow(
   wsToken?: string | null,
   keepalive = false
 ): Promise<boolean> {
-  try {
-    const res = await fetch(
-      `/api/campaigns/${encodeURIComponent(campaignId)}/player`,
-      {
-        method: 'PUT',
-        headers: buildApiHeaders(dmToken, wsToken),
-        credentials: 'same-origin',
-        keepalive,
-        body: JSON.stringify(snapshot),
-      }
-    );
-    return res.ok;
-  } catch {
-    return false;
-  }
+  const res = await publishRemotePlayerSnapshotDetailed(
+    campaignId,
+    snapshot,
+    dmToken,
+    wsToken,
+    keepalive
+  );
+  return res.ok;
 }
 
 export function scheduleRemotePlayerPublish(
@@ -987,6 +1071,8 @@ export interface StorageVerificationResult {
   playerVerified: boolean;
   dmBytes: number;
   playerBytes: number;
+  remoteDmBytes?: number;
+  remotePlayerBytes?: number;
   roundTripMs: number;
   backend: StorageBackendMode;
 }
@@ -1020,6 +1106,8 @@ export async function verifyStorageIntegrity(
   let playerOk = Boolean(
     playerParsed && playerParsed.map.id === snapshot.map.id
   );
+  let remoteDmBytes: number | undefined;
+  let remotePlayerBytes: number | undefined;
 
   if (options?.upstashConfigured && options?.workspaceId) {
     const dmSaved = await saveRemoteDmCampaignNow(
@@ -1027,12 +1115,14 @@ export async function verifyStorageIntegrity(
       options.dmToken,
       options.wsToken
     );
-    const playerSaved = await publishRemotePlayerSnapshotNow(
+    const playerSaved = await publishRemotePlayerSnapshotDetailed(
       campaign.id,
       snapshot,
       options.dmToken,
       options.wsToken
     );
+    remoteDmBytes = dmSaved.storedBytes;
+    remotePlayerBytes = playerSaved.storedBytes;
     const [dmLoaded, playerLoaded] = await Promise.all([
       fetchRemoteDmCampaign(campaign.id, options.dmToken, options.wsToken),
       fetchRemotePlayerSnapshot(campaign.id, options.workspaceId),
@@ -1045,7 +1135,7 @@ export async function verifyStorageIntegrity(
       dmLoaded.campaign.id === campaign.id;
     playerOk =
       playerOk &&
-      playerSaved &&
+      playerSaved.ok &&
       Boolean(playerLoaded && playerLoaded.map.id === snapshot.map.id);
   }
 
@@ -1055,6 +1145,8 @@ export async function verifyStorageIntegrity(
     playerVerified: playerOk,
     dmBytes: new Blob([dmRaw]).size,
     playerBytes: new Blob([playerRaw]).size,
+    remoteDmBytes,
+    remotePlayerBytes,
     roundTripMs: Number((t1 - t0).toFixed(2)),
     backend,
   };

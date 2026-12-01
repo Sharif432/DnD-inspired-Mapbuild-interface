@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { decodeRedisPayload, encodeRedisPayload } from './redisCodec.js';
 
 export interface CampaignIndexEntry {
   id: string;
@@ -125,6 +126,14 @@ export function wsIndexKey(workspaceId: string): string {
   return `${getStorageName()}:ws:${workspaceId}:index`;
 }
 
+export function wsCampaignHashKey(
+  workspaceId: string,
+  campaignId: string
+): string {
+  return `${getStorageName()}:ws:${workspaceId}:campaign:${campaignId}`;
+}
+
+// Legacy string keys preserved for transparent read fallback & cleanup
 export function wsDmCampaignKey(workspaceId: string, campaignId: string): string {
   return `${getStorageName()}:ws:${workspaceId}:campaign:${campaignId}:dm`;
 }
@@ -187,32 +196,97 @@ export async function redisGetJson<T>(
   key: string,
   options?: { readOnly?: boolean }
 ): Promise<T | null> {
-  const raw = await upstashCommand<string | null>(['GET', key], options);
-  if (!raw) return null;
-  if (typeof raw === 'string') {
-    return JSON.parse(raw) as T;
-  }
-  return raw as unknown as T;
+  const raw = await upstashCommand<unknown>(['GET', key], options);
+  return decodeRedisPayload<T>(raw);
 }
 
-export async function redisSetJson(key: string, value: unknown): Promise<void> {
-  await upstashCommand(['SET', key, JSON.stringify(value)]);
+export async function redisSetJson(key: string, value: unknown): Promise<number> {
+  const encoded = encodeRedisPayload(value);
+  await upstashCommand(['SET', key, encoded]);
+  return Buffer.byteLength(encoded, 'utf8');
 }
 
 export async function redisSetJsonEx(
   key: string,
   value: unknown,
   ttlSeconds: number
+): Promise<number> {
+  const encoded = encodeRedisPayload(value);
+  await upstashCommand(['SET', key, encoded, 'EX', ttlSeconds]);
+  return Buffer.byteLength(encoded, 'utf8');
+}
+
+export async function redisHGetJson<T>(
+  key: string,
+  field: string,
+  options?: { readOnly?: boolean }
+): Promise<T | null> {
+  const raw = await upstashCommand<unknown>(['HGET', key, field], options);
+  return decodeRedisPayload<T>(raw);
+}
+
+export async function redisHSetJsonFields(
+  key: string,
+  fields: Record<string, unknown>
+): Promise<number> {
+  const entries = Object.entries(fields);
+  if (entries.length === 0) return 0;
+  const args: Array<string | number> = ['HSET', key];
+  let totalBytes = 0;
+  for (const [field, value] of entries) {
+    const encoded = encodeRedisPayload(value);
+    totalBytes += Buffer.byteLength(encoded, 'utf8');
+    args.push(field, encoded);
+  }
+  await upstashCommand(args);
+  return totalBytes;
+}
+
+export async function redisHGetAllJson(
+  key: string,
+  options?: { readOnly?: boolean }
+): Promise<Record<string, unknown> | null> {
+  const raw = await upstashCommand<unknown>(['HGETALL', key], options);
+  if (!raw) return null;
+
+  const out: Record<string, unknown> = {};
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const field = String(raw[i]);
+      out[field] = decodeRedisPayload(raw[i + 1]);
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  if (typeof raw === 'object') {
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length === 0) return null;
+    for (const [field, val] of entries) {
+      out[field] = decodeRedisPayload(val);
+    }
+    return out;
+  }
+
+  return null;
+}
+
+export async function redisHDelFields(
+  key: string,
+  fields: string[]
 ): Promise<void> {
-  await upstashCommand(['SET', key, JSON.stringify(value), 'EX', ttlSeconds]);
+  if (fields.length === 0) return;
+  await upstashCommand(['HDEL', key, ...fields]);
 }
 
 export async function redisExpire(key: string, ttlSeconds: number): Promise<void> {
   await upstashCommand(['EXPIRE', key, ttlSeconds]);
 }
 
-export async function redisDel(key: string): Promise<void> {
-  await upstashCommand(['DEL', key]);
+export async function redisDel(...keys: string[]): Promise<void> {
+  const filtered = keys.filter(Boolean);
+  if (filtered.length === 0) return;
+  await upstashCommand(['DEL', ...filtered]);
 }
 
 export async function pingUpstash(): Promise<{ ok: boolean; error?: string }> {

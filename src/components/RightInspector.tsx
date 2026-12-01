@@ -964,7 +964,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </span>
                 <span className="font-mono text-[11px] text-[#8A94A6] truncate">
                   {storageBackend === 'upstash-redis' && workspace
-                    ? 'Upstash Redis · Method 1'
+                    ? 'Redis Hash · Gzip'
                     : 'Local Keyed · Method 1'}
                 </span>
               </div>
@@ -1010,7 +1010,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
               <div className="font-mono text-[10px] text-[#6E7A91] truncate">
                 {workspace
-                  ? `Key: ${storageName}:ws:${workspace.id}:campaign:${campaign.id}:dm`
+                  ? `Hash: ${storageName}:ws:${workspace.id}:campaign:${campaign.id}`
                   : `Key: ${storageName}:campaign:${campaign.id}:dm`}
               </div>
             </div>

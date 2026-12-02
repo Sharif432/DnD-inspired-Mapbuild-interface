@@ -43,6 +43,22 @@ export interface CombatantToken {
   visionFt: number;
   facingDeg: number;
   bloodied: boolean;
+  partyMemberId?: string;
+  customColor?: string;
+  badge?: string;
+}
+
+export interface PartyMemberTemplate {
+  id: string;
+  name: string;
+  roleNote: string;
+  rank: ChessRank;
+  accentColor: string;
+  badge: string;
+  hp: string;
+  ac: string;
+  auraFt: 0 | 5 | 10 | 15 | 20;
+  visionFt: number;
 }
 
 export interface CheckerObject {
@@ -83,6 +99,7 @@ export interface CampaignData {
   updatedAt: string;
   activeMapId: string;
   maps: EncounterState[];
+  partyRoster?: PartyMemberTemplate[];
 }
 
 export interface CampaignSummary {
@@ -119,6 +136,7 @@ export type ToolMode =
   | 'select'
   | 'paint_terrain'
   | 'place_combatant'
+  | 'place_party_member'
   | 'place_object'
   | 'measure'
   | 'fog_reveal'

@@ -96,6 +96,12 @@ export const PlayerSidebar: React.FC<PlayerSidebarProps> = ({
                       <span className="font-mono text-[11px] text-amber-300 w-6 shrink-0 tabular-nums">
                         {formatCoord(c.col, c.row)}
                       </span>
+                      {c.customColor && (
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: c.customColor }}
+                        />
+                      )}
                       <span className="text-sm leading-none shrink-0">
                         {meta?.symbol}
                       </span>

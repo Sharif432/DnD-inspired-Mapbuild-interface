@@ -3,7 +3,9 @@ import {
   CHECKER_CATALOG,
   CHESS_CATALOG,
   ENCOUNTER_PRESETS,
+  PARTY_COLOR_PALETTE,
   TERRAIN_CATALOG,
+  derivePartyBadge,
 } from '../data/presets';
 import {
   CampaignData,
@@ -17,12 +19,14 @@ import {
   Faction,
   FogSettings,
   GridStyle,
+  PartyMemberTemplate,
   StorageBackendMode,
   WorkspaceInfo,
   formatCoord,
   squareKey,
 } from '../types/map';
 import {
+  BookmarkPlus,
   Check,
   Cloud,
   Copy,
@@ -38,6 +42,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Sparkles,
   Sun,
   Trash2,
   Upload,
@@ -95,6 +100,9 @@ interface RightInspectorProps {
   onDeleteObject: (id: string) => void;
   onSelectEntity: (id: string, col: number, row: number) => void;
   onRenameEntity: (id: string, newName: string) => void;
+  partyRoster: PartyMemberTemplate[];
+  onSaveCombatantToPartyRoster: (combatant: CombatantToken) => void;
+  onDeployAllPartyMembers: () => void;
   onChangeExportConfig: (patch: Partial<ExportConfig>) => void;
   onDownloadPng: () => void;
   onDownloadSvg: () => void;
@@ -152,6 +160,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onDeleteObject,
   onSelectEntity,
   onRenameEntity,
+  partyRoster,
+  onSaveCombatantToPartyRoster,
+  onDeployAllPartyMembers,
   onChangeExportConfig,
   onDownloadPng,
   onDownloadSvg,
@@ -410,28 +421,101 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
 
                 {selectedCombatant.faction === 'ally' && (
-                  <div>
-                    <label className="block text-[11px] text-[#8A94A6] mb-1">
-                      Fog Reveal View Range
-                    </label>
-                    <select
-                      value={selectedCombatant.visionFt ?? 30}
-                      onChange={(e) =>
-                        onUpdateCombatant(selectedCombatant.id, {
-                          visionFt: Number(e.target.value),
-                        })
-                      }
-                      className="w-full bg-[#10141C] border border-[#293245] rounded px-2 py-1.5 text-xs font-mono text-sky-200 focus:outline-none focus:border-sky-500"
-                    >
-                      <option value={15}>15 ft (3 sq · Dim Torch)</option>
-                      <option value={20}>20 ft (4 sq · Torch)</option>
-                      <option value={25}>25 ft (5 sq · Standard)</option>
-                      <option value={30}>30 ft (6 sq · Lantern)</option>
-                      <option value={45}>45 ft (9 sq · Keen Sight)</option>
-                      <option value={60}>60 ft (12 sq · Darkvision)</option>
-                      <option value={90}>90 ft (18 sq · Superior)</option>
-                    </select>
-                  </div>
+                  <>
+                    <div>
+                      <label className="block text-[11px] text-[#8A94A6] mb-1">
+                        Fog Reveal View Range
+                      </label>
+                      <select
+                        value={selectedCombatant.visionFt ?? 30}
+                        onChange={(e) =>
+                          onUpdateCombatant(selectedCombatant.id, {
+                            visionFt: Number(e.target.value),
+                          })
+                        }
+                        className="w-full bg-[#10141C] border border-[#293245] rounded px-2 py-1.5 text-xs font-mono text-sky-200 focus:outline-none focus:border-sky-500"
+                      >
+                        <option value={15}>15 ft (3 sq · Dim Torch)</option>
+                        <option value={20}>20 ft (4 sq · Torch)</option>
+                        <option value={25}>25 ft (5 sq · Standard)</option>
+                        <option value={30}>30 ft (6 sq · Lantern)</option>
+                        <option value={45}>45 ft (9 sq · Keen Sight)</option>
+                        <option value={60}>60 ft (12 sq · Darkvision)</option>
+                        <option value={90}>90 ft (18 sq · Superior)</option>
+                      </select>
+                    </div>
+
+                    <div className="p-2.5 rounded-md bg-[#10141C] border border-[#252E3F] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-[#CBD5E1]">
+                          Unique Piece Identity
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={3}
+                          value={
+                            selectedCombatant.badge ??
+                            derivePartyBadge(selectedCombatant.name)
+                          }
+                          onChange={(e) =>
+                            onUpdateCombatant(selectedCombatant.id, {
+                              badge: e.target.value.toUpperCase(),
+                            })
+                          }
+                          placeholder="Tag"
+                          title="1-3 character crest on piece"
+                          className="w-14 bg-[#171C26] border border-[#293245] rounded px-1.5 py-0.5 text-[11px] font-mono uppercase text-center text-white focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] text-[#8A94A6]">Color</span>
+                        <div className="flex items-center gap-1.5">
+                          {PARTY_COLOR_PALETTE.map((c) => {
+                            const active =
+                              (selectedCombatant.customColor || '#2563EB') ===
+                              c.hex;
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                title={c.label}
+                                onClick={() =>
+                                  onUpdateCombatant(selectedCombatant.id, {
+                                    customColor: c.hex,
+                                  })
+                                }
+                                className={`w-4 h-4 rounded-full transition-transform cursor-pointer ${
+                                  active
+                                    ? 'ring-2 ring-white scale-110'
+                                    : 'opacity-80 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: c.hex }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSaveCombatantToPartyRoster(selectedCombatant)
+                        }
+                        className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-[11px] font-medium text-sky-200 transition-colors cursor-pointer"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                        <span>
+                          {selectedCombatant.partyMemberId &&
+                          partyRoster.some(
+                            (p) => p.id === selectedCombatant.partyMemberId
+                          )
+                            ? 'Update Party Piece Template'
+                            : 'Save as Unique Party Piece'}
+                        </span>
+                      </button>
+                    </div>
+                  </>
                 )}
 
                 <div className="flex items-center justify-between gap-2 pt-1">
@@ -683,11 +767,32 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {/* Encounter Roster Table with Inline Rename */}
             <div className="pt-3 border-t border-[#262E3E] space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-semibold text-[#CBD5E1]">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#CBD5E1]">
                 <span>Encounter Roster</span>
-                <span className="font-mono text-[11px] text-[#8A94A6] tabular-nums">
-                  {encounter.combatants.length} / {encounter.objects.length}
-                </span>
+                <div className="flex items-center gap-2">
+                  {partyRoster.some(
+                    (m) =>
+                      !encounter.combatants.some(
+                        (c) =>
+                          c.faction === 'ally' &&
+                          (c.partyMemberId === m.id ||
+                            c.name.trim().toLowerCase() ===
+                              m.name.trim().toLowerCase())
+                      )
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={onDeployAllPartyMembers}
+                      className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-[10px] font-semibold text-sky-200 whitespace-nowrap cursor-pointer"
+                    >
+                      <Sparkles className="w-2.5 h-2.5" />
+                      <span>Spawn Party</span>
+                    </button>
+                  )}
+                  <span className="font-mono text-[11px] text-[#8A94A6] tabular-nums">
+                    {encounter.combatants.length} / {encounter.objects.length}
+                  </span>
+                </div>
               </div>
 
               {encounter.combatants.length === 0 && encounter.objects.length === 0 ? (
@@ -745,6 +850,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           <span className="font-mono text-[11px] text-amber-300/90 w-6 shrink-0 tabular-nums">
                             {formatCoord(c.col, c.row)}
                           </span>
+                          {c.customColor && (
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: c.customColor }}
+                            />
+                          )}
                           <span className="text-sm leading-none shrink-0">
                             {meta?.symbol}
                           </span>

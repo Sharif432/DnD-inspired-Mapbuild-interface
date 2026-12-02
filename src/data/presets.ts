@@ -208,6 +208,27 @@ export const CHESS_CATALOG: ChessMeta[] = [
   },
 ];
 
+export const PARTY_COLOR_PALETTE = [
+  { id: 'cobalt', label: 'Cobalt', hex: '#2563EB' },
+  { id: 'emerald', label: 'Emerald', hex: '#059669' },
+  { id: 'violet', label: 'Violet', hex: '#7C3AED' },
+  { id: 'crimson', label: 'Crimson', hex: '#DC2626' },
+  { id: 'amber', label: 'Gold', hex: '#D97706' },
+  { id: 'cyan', label: 'Cyan', hex: '#0891B2' },
+  { id: 'rose', label: 'Rose', hex: '#DB2777' },
+  { id: 'slate', label: 'Steel', hex: '#475569' },
+] as const;
+
+export function derivePartyBadge(name: string): string {
+  const cleaned = name.trim().replace(/[^a-zA-Z0-9 ]+/g, '');
+  if (!cleaned) return 'P';
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
 export interface CheckerMeta {
   kind: CheckerKind;
   category: CheckerCategory;

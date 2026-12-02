@@ -15,6 +15,8 @@ import {
   CHECKER_CATALOG,
   CHESS_CATALOG,
   ENCOUNTER_PRESETS,
+  PARTY_COLOR_PALETTE,
+  derivePartyBadge,
 } from './data/presets';
 import {
   BoardTheme,
@@ -28,6 +30,7 @@ import {
   ExportConfig,
   Faction,
   FogSettings,
+  PartyMemberTemplate,
   PlayerSnapshot,
   StorageBackendMode,
   TerrainType,
@@ -125,6 +128,133 @@ function normalizeEncounter(enc: EncounterState): EncounterState {
   };
 }
 
+function normalizeCampaignData(raw: CampaignData): CampaignData {
+  const normalizedMaps = raw.maps.map(normalizeEncounter);
+  let partyRoster: PartyMemberTemplate[];
+
+  if (Array.isArray(raw.partyRoster)) {
+    partyRoster = raw.partyRoster.map((p, idx) => ({
+      ...p,
+      accentColor:
+        p.accentColor ||
+        PARTY_COLOR_PALETTE[idx % PARTY_COLOR_PALETTE.length].hex,
+      badge: p.badge || derivePartyBadge(p.name),
+      visionFt: p.visionFt ?? 30,
+      auraFt: p.auraFt ?? 0,
+    }));
+  } else {
+    const seedMap =
+      normalizedMaps.find((m) => m.combatants.some((c) => c.faction === 'ally')) ??
+      normalizedMaps[0];
+    const seenNames = new Set<string>();
+    partyRoster = [];
+    if (seedMap) {
+      for (const c of seedMap.combatants) {
+        if (c.faction !== 'ally') continue;
+        const normName = c.name.trim().toLowerCase();
+        if (!normName || seenNames.has(normName)) continue;
+        seenNames.add(normName);
+        const idx = partyRoster.length;
+        partyRoster.push({
+          id: c.partyMemberId || `pm-seed-${idx + 1}`,
+          name: c.name,
+          roleNote: c.roleNote,
+          rank: c.rank,
+          accentColor:
+            c.customColor ||
+            PARTY_COLOR_PALETTE[idx % PARTY_COLOR_PALETTE.length].hex,
+          badge: c.badge || derivePartyBadge(c.name),
+          hp: c.hp,
+          ac: c.ac,
+          auraFt: c.auraFt,
+          visionFt: c.visionFt ?? 30,
+        });
+      }
+    }
+  }
+
+  const byId = new Map(partyRoster.map((p) => [p.id, p]));
+  const byName = new Map(
+    partyRoster.map((p) => [p.name.trim().toLowerCase(), p])
+  );
+
+  const linkedMaps = normalizedMaps.map((m) => ({
+    ...m,
+    combatants: m.combatants.map((c) => {
+      if (c.faction !== 'ally') return c;
+      const matched =
+        (c.partyMemberId ? byId.get(c.partyMemberId) : undefined) ??
+        byName.get(c.name.trim().toLowerCase());
+      if (!matched) return c;
+      return {
+        ...c,
+        partyMemberId: c.partyMemberId ?? matched.id,
+        customColor: c.customColor ?? matched.accentColor,
+        badge: c.badge ?? matched.badge,
+      };
+    }),
+  }));
+
+  return {
+    ...raw,
+    maps: linkedMaps,
+    partyRoster,
+  };
+}
+
+function findOpenPartySquares(
+  encounter: EncounterState,
+  count: number
+): Array<{ col: number; row: number }> {
+  if (count <= 0) return [];
+  const occupied = new Set(
+    encounter.combatants.map((c) => squareKey(c.col, c.row))
+  );
+  const midCol = Math.floor(encounter.cols / 2);
+  const colOrder: number[] = [];
+  for (let offset = 0; offset < encounter.cols; offset += 1) {
+    const right = midCol + offset;
+    const left = midCol - offset - 1;
+    if (right >= 0 && right < encounter.cols) colOrder.push(right);
+    if (left >= 0 && left < encounter.cols) colOrder.push(left);
+  }
+
+  const candidates: Array<{ col: number; row: number; priority: number }> = [];
+  for (let r = encounter.rows - 1; r >= 0; r -= 1) {
+    for (const c of colOrder) {
+      const key = squareKey(c, r);
+      if (occupied.has(key)) continue;
+      const terrain = encounter.terrain[key] ?? 'clear';
+      if (terrain === 'wall' || terrain === 'chasm') continue;
+      const priority =
+        terrain === 'clear' || terrain === 'dais' || terrain === 'door'
+          ? 0
+          : 1;
+      candidates.push({ col: c, row: r, priority });
+    }
+  }
+
+  candidates.sort((a, b) => a.priority - b.priority);
+  const picked = candidates.slice(0, count).map(({ col, row }) => ({ col, row }));
+
+  if (picked.length < count) {
+    for (let r = encounter.rows - 1; r >= 0 && picked.length < count; r -= 1) {
+      for (const c of colOrder) {
+        if (picked.length >= count) break;
+        const key = squareKey(c, r);
+        if (
+          occupied.has(key) ||
+          picked.some((p) => p.col === c && p.row === r)
+        ) {
+          continue;
+        }
+        picked.push({ col: c, row: r });
+      }
+    }
+  }
+  return picked;
+}
+
 function isSafeCampaignId(id: string | null): id is string {
   return Boolean(id && /^[a-zA-Z0-9_-]{3,64}$/.test(id));
 }
@@ -136,21 +266,18 @@ function isSafeWorkspaceId(id: string | null): id is string {
 function loadInitialCampaign(urlCampaignId: string | null): CampaignData {
   const stored = loadDmCampaign(urlCampaignId ?? undefined);
   if (stored) {
-    return {
-      ...stored,
-      maps: stored.maps.map(normalizeEncounter),
-    };
+    return normalizeCampaignData(stored);
   }
   const initialMaps = ENCOUNTER_PRESETS.slice(0, 3).map((p) =>
     normalizeEncounter(structuredClone(p.state))
   );
-  return {
+  return normalizeCampaignData({
     id: urlCampaignId ?? 'default-campaign',
     name: 'Shattered Bastion Campaign',
     updatedAt: new Date().toISOString(),
     activeMapId: initialMaps[0].id,
     maps: initialMaps,
-  };
+  });
 }
 
 function detectInitialMode(): {
@@ -231,6 +358,9 @@ export default function App() {
   const [selectedTerrain, setSelectedTerrain] = useState<TerrainType>('wall');
   const [selectedRank, setSelectedRank] = useState<ChessRank>('knight');
   const [selectedFaction, setSelectedFaction] = useState<Faction>('ally');
+  const [selectedPartyMemberId, setSelectedPartyMemberId] = useState<string | null>(
+    null
+  );
   const [selectedCheckerKind, setSelectedCheckerKind] =
     useState<CheckerKind>('loot_crate');
   const [placeCheckerHidden, setPlaceCheckerHidden] = useState<boolean>(false);
@@ -373,10 +503,7 @@ export default function App() {
           sessionRes.activeCampaign.id === requestedCid
         ) {
           skipNextSaveRef.current = true;
-          const hydrated: CampaignData = {
-            ...sessionRes.activeCampaign,
-            maps: sessionRes.activeCampaign.maps.map(normalizeEncounter),
-          };
+          const hydrated = normalizeCampaignData(sessionRes.activeCampaign);
           setCampaign(hydrated);
           setActiveCampaignIdLocal(hydrated.id);
           saveDmCampaign(hydrated, true);
@@ -391,10 +518,7 @@ export default function App() {
           if (cancelled) return;
           if (res.status === 'ok') {
             skipNextSaveRef.current = true;
-            const hydrated: CampaignData = {
-              ...res.campaign,
-              maps: res.campaign.maps.map(normalizeEncounter),
-            };
+            const hydrated = normalizeCampaignData(res.campaign);
             setCampaign(hydrated);
             setActiveCampaignIdLocal(hydrated.id);
             saveDmCampaign(hydrated, true);
@@ -798,6 +922,77 @@ export default function App() {
       return;
     }
 
+    if (toolMode === 'place_party_member' && selectedPartyMemberId) {
+      const member = (campaign.partyRoster ?? []).find(
+        (p) => p.id === selectedPartyMemberId
+      );
+      if (!member) return;
+
+      const existingMemberToken = dmEncounter.combatants.find(
+        (c) =>
+          c.faction === 'ally' &&
+          (c.partyMemberId === member.id ||
+            c.name.trim().toLowerCase() === member.name.trim().toLowerCase())
+      );
+
+      if (
+        existingMemberToken &&
+        existingMemberToken.col === col &&
+        existingMemberToken.row === row
+      ) {
+        setSelectedId(existingMemberToken.id);
+        setSelectedSquare({ col, row });
+        return;
+      }
+
+      const occupantAtTarget = dmEncounter.combatants.find(
+        (c) => c.col === col && c.row === row && c.id !== existingMemberToken?.id
+      );
+
+      const nextToken: CombatantToken = existingMemberToken
+        ? {
+            ...existingMemberToken,
+            col,
+            row,
+            partyMemberId: member.id,
+            customColor: member.accentColor,
+            badge: member.badge,
+          }
+        : {
+            id: makeId('c'),
+            col,
+            row,
+            rank: member.rank,
+            faction: 'ally',
+            name: member.name,
+            roleNote: member.roleNote,
+            hp: member.hp,
+            ac: member.ac,
+            auraFt: member.auraFt,
+            visionFt: member.visionFt,
+            facingDeg: 0,
+            bloodied: false,
+            partyMemberId: member.id,
+            customColor: member.accentColor,
+            badge: member.badge,
+          };
+
+      updateActiveMap((prev) => ({
+        ...prev,
+        combatants: [
+          ...prev.combatants.filter(
+            (c) => c.id !== existingMemberToken?.id && c.id !== occupantAtTarget?.id
+          ),
+          nextToken,
+        ],
+      }));
+      setSelectedId(nextToken.id);
+      setSelectedSquare({ col, row });
+      setInspectorTab('inspector');
+      playTabletopSound('piece', muted);
+      return;
+    }
+
     if (toolMode === 'place_combatant') {
       const meta = CHESS_CATALOG.find((c) => c.rank === selectedRank)!;
       const existingAtCell = dmEncounter.combatants.find(
@@ -1049,7 +1244,7 @@ export default function App() {
       }
       const normalizedMaps = parsed.maps.map(normalizeEncounter);
       const restoredId = isSafeCampaignId(parsed.id) ? parsed.id : makeId('camp');
-      const restored: CampaignData = {
+      const restored = normalizeCampaignData({
         id: restoredId,
         name: parsed.name || 'Imported Campaign',
         updatedAt: new Date().toISOString(),
@@ -1057,7 +1252,10 @@ export default function App() {
           normalizedMaps.find((m) => m.id === parsed.activeMapId)?.id ??
           normalizedMaps[0].id,
         maps: normalizedMaps,
-      };
+        partyRoster: Array.isArray(parsed.partyRoster)
+          ? parsed.partyRoster
+          : undefined,
+      });
       setCampaign(restored);
       syncBrowserCampaignQuery(restored.id);
       setHistory([]);
@@ -1211,10 +1409,7 @@ export default function App() {
 
     if (res.activeCampaign) {
       skipNextSaveRef.current = true;
-      const loaded: CampaignData = {
-        ...res.activeCampaign,
-        maps: res.activeCampaign.maps.map(normalizeEncounter),
-      };
+      const loaded = normalizeCampaignData(res.activeCampaign);
       setCampaign(loaded);
       saveDmCampaign(loaded, true);
       setDmPasswordSet(Boolean(res.passwordRequired));
@@ -1280,10 +1475,7 @@ export default function App() {
       }
       if (res.status === 'ok') {
         skipNextSaveRef.current = true;
-        const loaded: CampaignData = {
-          ...res.campaign,
-          maps: res.campaign.maps.map(normalizeEncounter),
-        };
+        const loaded = normalizeCampaignData(res.campaign);
         setCampaign(loaded);
         saveDmCampaign(loaded, true);
         setPendingUnlockCampaignId(null);
@@ -1298,10 +1490,7 @@ export default function App() {
     const local = loadDmCampaign(targetId);
     if (local) {
       skipNextSaveRef.current = true;
-      const loaded: CampaignData = {
-        ...local,
-        maps: local.maps.map(normalizeEncounter),
-      };
+      const loaded = normalizeCampaignData(local);
       setCampaign(loaded);
       setActiveCampaignIdLocal(loaded.id);
       setPendingUnlockCampaignId(null);
@@ -1327,6 +1516,7 @@ export default function App() {
       updatedAt: new Date().toISOString(),
       activeMapId: freshMap.id,
       maps: [freshMap],
+      partyRoster: [],
     };
 
     skipNextSaveRef.current = true;
@@ -1405,6 +1595,211 @@ export default function App() {
       window.history.replaceState(null, '', url);
       showNotice('Player link ready in address bar.');
     }
+  };
+
+  const partyRoster = campaign.partyRoster ?? [];
+
+  const handleSavePartyMember = (member: PartyMemberTemplate) => {
+    setCampaign((prev) => {
+      const currentRoster = prev.partyRoster ?? [];
+      const exists = currentRoster.some((p) => p.id === member.id);
+      const nextRoster = exists
+        ? currentRoster.map((p) => (p.id === member.id ? member : p))
+        : [...currentRoster, member];
+      const nextMaps = prev.maps.map((m) => {
+        let changed = false;
+        const nextCombatants = m.combatants.map((c) => {
+          if (c.faction === 'ally' && c.partyMemberId === member.id) {
+            changed = true;
+            return {
+              ...c,
+              name: member.name,
+              roleNote: member.roleNote,
+              rank: member.rank,
+              customColor: member.accentColor,
+              badge: member.badge,
+              visionFt: member.visionFt,
+              auraFt: member.auraFt,
+            };
+          }
+          return c;
+        });
+        return changed
+          ? normalizeEncounter({ ...m, combatants: nextCombatants })
+          : m;
+      });
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        partyRoster: nextRoster,
+        maps: nextMaps,
+      };
+    });
+    showNotice(`Saved unique party piece "${member.name}".`);
+  };
+
+  const handleDeletePartyMember = (memberId: string) => {
+    setCampaign((prev) => ({
+      ...prev,
+      updatedAt: new Date().toISOString(),
+      partyRoster: (prev.partyRoster ?? []).filter((p) => p.id !== memberId),
+    }));
+    if (selectedPartyMemberId === memberId) {
+      setSelectedPartyMemberId(null);
+      if (toolMode === 'place_party_member') setToolMode('select');
+    }
+  };
+
+  const handleQuickSpawnPartyMember = (memberId: string) => {
+    const member = partyRoster.find((p) => p.id === memberId);
+    if (!member) return;
+    const alreadyOnMap = dmEncounter.combatants.find(
+      (c) =>
+        c.faction === 'ally' &&
+        (c.partyMemberId === member.id ||
+          c.name.trim().toLowerCase() === member.name.trim().toLowerCase())
+    );
+    if (alreadyOnMap) {
+      setSelectedId(alreadyOnMap.id);
+      setSelectedSquare({ col: alreadyOnMap.col, row: alreadyOnMap.row });
+      showNotice(`${member.name} is already on this map.`);
+      return;
+    }
+    const [spot] = findOpenPartySquares(dmEncounter, 1);
+    if (!spot) {
+      showNotice('No empty square available to spawn piece.');
+      return;
+    }
+    const token: CombatantToken = {
+      id: makeId('c'),
+      col: spot.col,
+      row: spot.row,
+      rank: member.rank,
+      faction: 'ally',
+      name: member.name,
+      roleNote: member.roleNote,
+      hp: member.hp,
+      ac: member.ac,
+      auraFt: member.auraFt,
+      visionFt: member.visionFt,
+      facingDeg: 0,
+      bloodied: false,
+      partyMemberId: member.id,
+      customColor: member.accentColor,
+      badge: member.badge,
+    };
+    updateActiveMap((prev) => ({
+      ...prev,
+      combatants: [...prev.combatants, token],
+    }));
+    setSelectedId(token.id);
+    setSelectedSquare(spot);
+    playTabletopSound('piece', muted);
+    showNotice(`Spawned ${member.name} onto ${dmEncounter.title}.`);
+  };
+
+  const handleDeployAllPartyMembers = () => {
+    const missing = partyRoster.filter(
+      (member) =>
+        !dmEncounter.combatants.some(
+          (c) =>
+            c.faction === 'ally' &&
+            (c.partyMemberId === member.id ||
+              c.name.trim().toLowerCase() === member.name.trim().toLowerCase())
+        )
+    );
+    if (missing.length === 0) {
+      showNotice('All party pieces are already deployed on this map.');
+      return;
+    }
+    const spots = findOpenPartySquares(dmEncounter, missing.length);
+    if (spots.length === 0) {
+      showNotice('No open squares available on this map.');
+      return;
+    }
+    const spawned: CombatantToken[] = missing
+      .slice(0, spots.length)
+      .map((member, idx) => ({
+        id: makeId('c'),
+        col: spots[idx].col,
+        row: spots[idx].row,
+        rank: member.rank,
+        faction: 'ally',
+        name: member.name,
+        roleNote: member.roleNote,
+        hp: member.hp,
+        ac: member.ac,
+        auraFt: member.auraFt,
+        visionFt: member.visionFt,
+        facingDeg: 0,
+        bloodied: false,
+        partyMemberId: member.id,
+        customColor: member.accentColor,
+        badge: member.badge,
+      }));
+    updateActiveMap((prev) => ({
+      ...prev,
+      combatants: [...prev.combatants, ...spawned],
+    }));
+    setSelectedId(spawned[0]?.id ?? null);
+    if (spots[0]) setSelectedSquare(spots[0]);
+    playTabletopSound('piece', muted);
+    showNotice(
+      `Spawned ${spawned.length} party ${
+        spawned.length === 1 ? 'piece' : 'pieces'
+      } onto "${dmEncounter.title}".`
+    );
+  };
+
+  const handleSaveCombatantToPartyRoster = (combatant: CombatantToken) => {
+    const templateId = combatant.partyMemberId || makeId('pm');
+    const color =
+      combatant.customColor ||
+      PARTY_COLOR_PALETTE[partyRoster.length % PARTY_COLOR_PALETTE.length].hex;
+    const badge = combatant.badge?.trim() || derivePartyBadge(combatant.name);
+    const template: PartyMemberTemplate = {
+      id: templateId,
+      name: combatant.name.trim() || 'Hero',
+      roleNote: combatant.roleNote.trim() || 'Adventurer',
+      rank: combatant.rank,
+      accentColor: color,
+      badge: badge.slice(0, 3).toUpperCase(),
+      hp: combatant.hp,
+      ac: combatant.ac,
+      auraFt: combatant.auraFt,
+      visionFt: combatant.visionFt ?? 30,
+    };
+
+    setCampaign((prev) => {
+      const currentRoster = prev.partyRoster ?? [];
+      const exists = currentRoster.some((p) => p.id === template.id);
+      const nextRoster = exists
+        ? currentRoster.map((p) => (p.id === template.id ? template : p))
+        : [...currentRoster, template];
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        partyRoster: nextRoster,
+        maps: prev.maps.map((m) =>
+          m.id === prev.activeMapId
+            ? {
+                ...m,
+                combatants: m.combatants.map((c) =>
+                  c.id === combatant.id
+                    ? {
+                        ...c,
+                        partyMemberId: template.id,
+                        customColor: template.accentColor,
+                        badge: template.badge,
+                      }
+                    : c
+                ),
+              }
+            : m
+        ),
+      };
+    });
+    showNotice(`Saved "${template.name}" to campaign Party Pieces.`);
   };
 
   return (
@@ -1567,10 +1962,7 @@ export default function App() {
                   );
                   if (remoteRes.status === 'ok') {
                     skipNextSaveRef.current = true;
-                    const loaded: CampaignData = {
-                      ...remoteRes.campaign,
-                      maps: remoteRes.campaign.maps.map(normalizeEncounter),
-                    };
+                    const loaded = normalizeCampaignData(remoteRes.campaign);
                     setCampaign(loaded);
                     saveDmCampaign(loaded, true);
                   }
@@ -1611,6 +2003,9 @@ export default function App() {
             selectedTerrain={selectedTerrain}
             selectedRank={selectedRank}
             selectedFaction={selectedFaction}
+            selectedPartyMemberId={selectedPartyMemberId}
+            partyRoster={partyRoster}
+            activeCombatants={dmEncounter.combatants}
             selectedCheckerKind={selectedCheckerKind}
             placeCheckerHidden={placeCheckerHidden}
             boardTheme={dmEncounter.theme}
@@ -1625,6 +2020,14 @@ export default function App() {
               setSelectedFaction(faction);
               setToolMode('place_combatant');
             }}
+            onSelectPartyMember={(memberId) => {
+              setSelectedPartyMemberId(memberId);
+              setToolMode('place_party_member');
+            }}
+            onSavePartyMember={handleSavePartyMember}
+            onDeletePartyMember={handleDeletePartyMember}
+            onQuickSpawnPartyMember={handleQuickSpawnPartyMember}
+            onDeployAllPartyMembers={handleDeployAllPartyMembers}
             onSelectChecker={(kind) => {
               setSelectedCheckerKind(kind);
               const meta = CHECKER_CATALOG.find((c) => c.kind === kind);
@@ -2017,6 +2420,9 @@ export default function App() {
               setInspectorTab('inspector');
             }}
             onRenameEntity={handleRenameEntity}
+            partyRoster={partyRoster}
+            onSaveCombatantToPartyRoster={handleSaveCombatantToPartyRoster}
+            onDeployAllPartyMembers={handleDeployAllPartyMembers}
             onChangeExportConfig={(patch) =>
               setExportConfig((prev) => ({ ...prev, ...patch }))
             }

@@ -4,29 +4,37 @@ import {
   BOARD_THEMES,
   CHECKER_CATALOG,
   CHESS_CATALOG,
+  PARTY_COLOR_PALETTE,
   TERRAIN_CATALOG,
+  derivePartyBadge,
 } from '../data/presets';
 import {
   BoardTheme,
   CheckerCategory,
   CheckerKind,
   ChessRank,
+  CombatantToken,
   Faction,
+  PartyMemberTemplate,
   TerrainType,
   ToolMode,
+  formatCoord,
 } from '../types/map';
 import {
   CheckerGlyph,
   ChessSilhouetteGlyph,
   TerrainCellSvg,
 } from './TopDownPieces';
-import { Eye, EyeOff } from 'lucide-react';
+import { Eye, EyeOff, Pencil, Plus, Sparkles, Trash2, Users } from 'lucide-react';
 
 interface LeftPaletteProps {
   toolMode: ToolMode;
   selectedTerrain: TerrainType;
   selectedRank: ChessRank;
   selectedFaction: Faction;
+  selectedPartyMemberId: string | null;
+  partyRoster: PartyMemberTemplate[];
+  activeCombatants: CombatantToken[];
   selectedCheckerKind: CheckerKind;
   placeCheckerHidden: boolean;
   boardTheme: BoardTheme;
@@ -34,6 +42,11 @@ interface LeftPaletteProps {
   boardRows: number;
   onSelectTerrain: (t: TerrainType) => void;
   onSelectCombatant: (rank: ChessRank, faction: Faction) => void;
+  onSelectPartyMember: (memberId: string) => void;
+  onSavePartyMember: (member: PartyMemberTemplate) => void;
+  onDeletePartyMember: (memberId: string) => void;
+  onQuickSpawnPartyMember: (memberId: string) => void;
+  onDeployAllPartyMembers: () => void;
   onSelectChecker: (kind: CheckerKind) => void;
   onTogglePlaceCheckerHidden: () => void;
   onChangeTheme: (theme: BoardTheme) => void;
@@ -49,11 +62,32 @@ const CATEGORY_LABELS: Record<CheckerCategory, string> = {
   obstacle: 'Cover & Props',
 };
 
+function makeEmptyPartyDraft(rosterLength: number): PartyMemberTemplate {
+  const defaultMeta = CHESS_CATALOG[4]; // Knight
+  const color =
+    PARTY_COLOR_PALETTE[rosterLength % PARTY_COLOR_PALETTE.length].hex;
+  return {
+    id: `pm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    name: `Hero ${rosterLength + 1}`,
+    roleNote: 'Adventurer',
+    rank: defaultMeta.rank,
+    accentColor: color,
+    badge: `H${rosterLength + 1}`,
+    hp: defaultMeta.defaultHp,
+    ac: defaultMeta.defaultAc,
+    auraFt: 0,
+    visionFt: 30,
+  };
+}
+
 export const LeftPalette: React.FC<LeftPaletteProps> = ({
   toolMode,
   selectedTerrain,
   selectedRank,
   selectedFaction,
+  selectedPartyMemberId,
+  partyRoster,
+  activeCombatants,
   selectedCheckerKind,
   placeCheckerHidden,
   boardTheme,
@@ -61,15 +95,31 @@ export const LeftPalette: React.FC<LeftPaletteProps> = ({
   boardRows,
   onSelectTerrain,
   onSelectCombatant,
+  onSelectPartyMember,
+  onSavePartyMember,
+  onDeletePartyMember,
+  onQuickSpawnPartyMember,
+  onDeployAllPartyMembers,
   onSelectChecker,
   onTogglePlaceCheckerHidden,
   onChangeTheme,
   onChangeSize,
 }) => {
   const [activeTab, setActiveTab] = useState<PaletteTab>('terrain');
+  const [partyDraft, setPartyDraft] = useState<PartyMemberTemplate | null>(null);
   const currentTheme = BOARD_THEMES[boardTheme];
 
   const categories: CheckerCategory[] = ['loot', 'trap', 'mechanism', 'obstacle'];
+
+  const findOnMap = (member: PartyMemberTemplate) =>
+    activeCombatants.find(
+      (c) =>
+        c.faction === 'ally' &&
+        (c.partyMemberId === member.id ||
+          c.name.trim().toLowerCase() === member.name.trim().toLowerCase())
+    );
+
+  const unplacedCount = partyRoster.filter((m) => !findOnMap(m)).length;
 
   return (
     <aside className="w-72 shrink-0 bg-[#171C26] border-r border-[#272F3F] flex flex-col h-full overflow-hidden">
@@ -94,7 +144,9 @@ export const LeftPalette: React.FC<LeftPaletteProps> = ({
             type="button"
             onClick={() => {
               setActiveTab('chess');
-              onSelectCombatant(selectedRank, selectedFaction);
+              if (toolMode !== 'place_party_member') {
+                onSelectCombatant(selectedRank, selectedFaction);
+              }
             }}
             className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'chess'
@@ -170,10 +222,306 @@ export const LeftPalette: React.FC<LeftPaletteProps> = ({
         )}
 
         {activeTab === 'chess' && (
-          <div className="space-y-3">
-            <div>
+          <div className="space-y-3.5">
+            {/* Unique Campaign Party Pieces (reusable across all maps) */}
+            <div className="p-2.5 rounded-lg bg-[#10141C] border border-[#252E3F] space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="text-xs font-semibold text-[#F1F5F9] truncate">
+                    Party Pieces ({partyRoster.length})
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {unplacedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onDeployAllPartyMembers}
+                      title="Spawn all unplaced party pieces onto open squares on this map"
+                      className="flex items-center gap-1 px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-[10px] font-semibold text-sky-200 whitespace-nowrap cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Deploy ({unplacedCount})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPartyDraft(makeEmptyPartyDraft(partyRoster.length))}
+                    title="Create a unique party chess piece"
+                    className="flex items-center gap-0.5 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[10px] font-semibold text-amber-200 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>New</span>
+                  </button>
+                </div>
+              </div>
+
+              {partyDraft && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const cleanName = partyDraft.name.trim() || 'Hero';
+                    const cleanBadge =
+                      partyDraft.badge.trim().slice(0, 3).toUpperCase() ||
+                      derivePartyBadge(cleanName);
+                    onSavePartyMember({
+                      ...partyDraft,
+                      name: cleanName,
+                      badge: cleanBadge,
+                    });
+                    onSelectPartyMember(partyDraft.id);
+                    setPartyDraft(null);
+                  }}
+                  className="p-2.5 rounded-md bg-[#161C27] border border-amber-500/40 space-y-2"
+                >
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <input
+                      type="text"
+                      value={partyDraft.name}
+                      onChange={(e) =>
+                        setPartyDraft((d) =>
+                          d ? { ...d, name: e.target.value } : d
+                        )
+                      }
+                      placeholder="Hero name"
+                      className="col-span-2 bg-[#0E1219] border border-[#2B3548] rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="text"
+                      maxLength={3}
+                      value={partyDraft.badge}
+                      onChange={(e) =>
+                        setPartyDraft((d) =>
+                          d
+                            ? { ...d, badge: e.target.value.toUpperCase() }
+                            : d
+                        )
+                      }
+                      placeholder="Tag"
+                      title="1-3 character crest displayed on piece"
+                      className="bg-[#0E1219] border border-[#2B3548] rounded px-2 py-1 text-xs font-mono uppercase text-center text-white focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={partyDraft.rank}
+                      onChange={(e) =>
+                        setPartyDraft((d) =>
+                          d ? { ...d, rank: e.target.value as ChessRank } : d
+                        )
+                      }
+                      className="bg-[#0E1219] border border-[#2B3548] rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-amber-500"
+                    >
+                      {CHESS_CATALOG.map((c) => (
+                        <option key={c.rank} value={c.rank}>
+                          {c.title}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={partyDraft.roleNote}
+                      onChange={(e) =>
+                        setPartyDraft((d) =>
+                          d ? { ...d, roleNote: e.target.value } : d
+                        )
+                      }
+                      placeholder="Class (e.g. Paladin)"
+                      className="bg-[#0E1219] border border-[#2B3548] rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1 pt-0.5">
+                    <span className="text-[10px] text-[#8A94A6]">Color</span>
+                    <div className="flex items-center gap-1.5">
+                      {PARTY_COLOR_PALETTE.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          title={c.label}
+                          onClick={() =>
+                            setPartyDraft((d) =>
+                              d ? { ...d, accentColor: c.hex } : d
+                            )
+                          }
+                          className={`w-4 h-4 rounded-full transition-transform cursor-pointer ${
+                            partyDraft.accentColor === c.hex
+                              ? 'ring-2 ring-white scale-110'
+                              : 'opacity-80 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: c.hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <div>
+                      <span className="block text-[10px] text-[#8A94A6]">HP</span>
+                      <input
+                        type="text"
+                        value={partyDraft.hp}
+                        onChange={(e) =>
+                          setPartyDraft((d) =>
+                            d ? { ...d, hp: e.target.value } : d
+                          )
+                        }
+                        className="w-full bg-[#0E1219] border border-[#2B3548] rounded px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#8A94A6]">AC</span>
+                      <input
+                        type="text"
+                        value={partyDraft.ac}
+                        onChange={(e) =>
+                          setPartyDraft((d) =>
+                            d ? { ...d, ac: e.target.value } : d
+                          )
+                        }
+                        className="w-full bg-[#0E1219] border border-[#2B3548] rounded px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#8A94A6]">Sight</span>
+                      <select
+                        value={partyDraft.visionFt}
+                        onChange={(e) =>
+                          setPartyDraft((d) =>
+                            d ? { ...d, visionFt: Number(e.target.value) } : d
+                          )
+                        }
+                        className="w-full bg-[#0E1219] border border-[#2B3548] rounded px-1 py-1 text-xs font-mono text-sky-200"
+                      >
+                        <option value={15}>15ft</option>
+                        <option value={20}>20ft</option>
+                        <option value={25}>25ft</option>
+                        <option value={30}>30ft</option>
+                        <option value={45}>45ft</option>
+                        <option value={60}>60ft</option>
+                        <option value={90}>90ft</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setPartyDraft(null)}
+                      className="px-2 py-1 rounded text-[11px] text-[#94A3B8] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#11151C] text-[11px] font-bold cursor-pointer"
+                    >
+                      Save Piece
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {partyRoster.length === 0 ? (
+                <p className="text-[11px] text-[#7D889B] leading-relaxed">
+                  Create custom party chess pieces once to spawn them quickly on every map.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {partyRoster.map((member) => {
+                    const isPlacing =
+                      toolMode === 'place_party_member' &&
+                      selectedPartyMemberId === member.id;
+                    const deployed = findOnMap(member);
+                    return (
+                      <div
+                        key={member.id}
+                        className={`group flex items-center gap-2 p-1.5 rounded-lg border transition-colors ${
+                          isPlacing
+                            ? 'bg-[#212A3B] border-amber-500/70'
+                            : 'bg-[#161C27] border-transparent hover:border-[#2C364A]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectPartyMember(member.id)}
+                          className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                          title={
+                            deployed
+                              ? `Click board to move ${member.name} (currently at ${formatCoord(
+                                  deployed.col,
+                                  deployed.row
+                                )})`
+                              : `Click board to spawn ${member.name}`
+                          }
+                        >
+                          <svg
+                            viewBox="0 0 100 100"
+                            className="w-8 h-8 shrink-0 rounded bg-[#10141C] border border-[#283144]"
+                          >
+                            <ChessSilhouetteGlyph
+                              rank={member.rank}
+                              faction="ally"
+                              customColor={member.accentColor}
+                              badge={member.badge}
+                            />
+                          </svg>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-semibold text-[#F1F5F9] truncate">
+                                {member.name}
+                              </span>
+                              {deployed && (
+                                <span className="font-mono text-[10px] text-sky-300 shrink-0">
+                                  {formatCoord(deployed.col, deployed.row)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-[#8A94A6] truncate">
+                              {member.roleNote} · HP {member.hp} · AC {member.ac}
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {!deployed && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickSpawnPartyMember(member.id)}
+                              title={`Spawn ${member.name} onto map`}
+                              className="p-1 rounded text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPartyDraft({ ...member })}
+                            title={`Edit ${member.name}`}
+                            className="p-1 rounded text-[#8A94A6] hover:text-white hover:bg-[#273145] opacity-70 group-hover:opacity-100 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeletePartyMember(member.id)}
+                            title={`Delete ${member.name} from party roster`}
+                            className="p-1 rounded text-[#8A94A6] hover:text-red-400 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="pt-1 border-t border-[#232B3B]">
               <div className="text-xs text-[#8A94A6] px-1 mb-1.5">
-                Combatant Faction
+                Standard Combatant Faction
               </div>
               <div className="grid grid-cols-3 gap-1 p-1 bg-[#10141C] rounded-lg border border-[#232A38]">
                 {(['ally', 'enemy', 'neutral'] as Faction[]).map((fac) => (

@@ -146,6 +146,7 @@ interface CampaignHashMeta {
   updatedAt: string;
   activeMapId: string;
   mapIds: string[];
+  partyRoster?: unknown[];
 }
 
 async function loadCampaignAuthHash(
@@ -204,6 +205,9 @@ async function loadCampaignFromRedis(
         activeMapId:
           meta.activeMapId || (maps[0].id as string | undefined) || '',
         maps,
+        ...(Array.isArray(meta.partyRoster)
+          ? { partyRoster: meta.partyRoster }
+          : {}),
       };
     }
   }
@@ -239,6 +243,9 @@ async function loadCampaignFromRedis(
           ? legacy.activeMapId
           : String(maps[0].id ?? ''),
       maps,
+      partyRoster: Array.isArray(legacy.partyRoster)
+        ? legacy.partyRoster
+        : undefined,
     }).catch(() => {});
   }
 
@@ -255,6 +262,7 @@ async function saveCampaignToRedis(
     maps: Array<Record<string, unknown>>;
     allMapIds?: string[];
     partialMaps?: boolean;
+    partyRoster?: unknown[];
   }
 ): Promise<{ storedBytes: number; needsFullSync?: boolean; mapCount: number }> {
   const hashKey = wsCampaignHashKey(workspaceId, payload.id);
@@ -275,12 +283,19 @@ async function saveCampaignToRedis(
   const activeMapId =
     payload.activeMapId || allMapIds[0] || providedMapIds[0] || '';
 
+  const resolvedPartyRoster = Array.isArray(payload.partyRoster)
+    ? payload.partyRoster
+    : Array.isArray(existingMeta?.partyRoster)
+    ? existingMeta.partyRoster
+    : undefined;
+
   const meta: CampaignHashMeta = {
     id: payload.id,
     name: payload.name,
     updatedAt: payload.updatedAt,
     activeMapId,
     mapIds: allMapIds,
+    ...(resolvedPartyRoster ? { partyRoster: resolvedPartyRoster } : {}),
   };
 
   const fields: Record<string, unknown> = { meta };
@@ -776,6 +791,7 @@ export async function handleCampaignDm(
       maps?: Array<Record<string, unknown>>;
       allMapIds?: string[];
       partialMaps?: boolean;
+      partyRoster?: unknown[];
     }>(req);
     if (
       !body ||
@@ -796,6 +812,7 @@ export async function handleCampaignDm(
       maps: body.maps,
       allMapIds: body.allMapIds,
       partialMaps: Boolean(body.partialMaps),
+      partyRoster: Array.isArray(body.partyRoster) ? body.partyRoster : undefined,
     });
 
     if (saveResult.needsFullSync) {

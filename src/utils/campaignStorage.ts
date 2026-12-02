@@ -723,6 +723,7 @@ function buildIncrementalCampaignBody(campaign: CampaignData): {
       allMapIds: campaign.maps.map((m) => m.id),
       maps: dirtyMaps,
       partialMaps: true,
+      partyRoster: campaign.partyRoster,
     },
   };
 }

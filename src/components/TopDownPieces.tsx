@@ -193,14 +193,35 @@ export const TerrainCellSvg: React.FC<TerrainCellProps> = ({
   );
 };
 
-function getFactionStyle(faction: Faction) {
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((ch) => ch + ch)
+          .join('')
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
+    return `rgba(59, 130, 246, ${alpha})`;
+  }
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function getFactionStyle(faction: Faction, customColor?: string) {
   if (faction === 'ally') {
+    const rim = customColor?.trim() ? customColor.trim() : '#3B82F6';
     return {
       base: '#F5F0E4',
-      inner: '#DFD7C5',
+      inner: customColor?.trim() ? '#EAE3D2' : '#DFD7C5',
       ink: '#1C222E',
-      rim: '#3B82F6',
-      aura: 'rgba(59, 130, 246, 0.35)',
+      rim,
+      accent: customColor?.trim() ? rim : '#1C222E',
+      aura: hexToRgba(rim, 0.35),
+      hasCustom: Boolean(customColor?.trim()),
     };
   }
   if (faction === 'enemy') {
@@ -209,7 +230,9 @@ function getFactionStyle(faction: Faction) {
       inner: '#2B3242',
       ink: '#F3F4F6',
       rim: '#DC2626',
+      accent: '#EF4444',
       aura: 'rgba(220, 38, 38, 0.35)',
+      hasCustom: false,
     };
   }
   return {
@@ -217,22 +240,33 @@ function getFactionStyle(faction: Faction) {
     inner: '#B57B20',
     ink: '#1F1607',
     rim: '#F59E0B',
+    accent: '#1F1607',
     aura: 'rgba(245, 158, 11, 0.35)',
+    hasCustom: false,
   };
 }
 
 export const ChessSilhouetteGlyph: React.FC<{
   rank: ChessRank;
   faction: Faction;
-}> = ({ rank, faction }) => {
-  const f = getFactionStyle(faction);
-  const accent = faction === 'enemy' ? '#EF4444' : f.ink;
+  customColor?: string;
+  badge?: string;
+}> = ({ rank, faction, customColor, badge }) => {
+  const f = getFactionStyle(faction, customColor);
+  const accent = f.accent;
 
   return (
     <g>
       {/* Turned pedestal collar */}
       <circle cx="50" cy="50" r="37" fill={f.base} stroke={f.ink} strokeWidth="2.5" />
-      <circle cx="50" cy="50" r="31" fill={f.inner} stroke={f.rim} strokeWidth="2.2" />
+      <circle
+        cx="50"
+        cy="50"
+        r="31"
+        fill={f.inner}
+        stroke={f.rim}
+        strokeWidth={f.hasCustom ? 3.8 : 2.2}
+      />
 
       {rank === 'king' && (
         <g>
@@ -314,6 +348,23 @@ export const ChessSilhouetteGlyph: React.FC<{
           <circle cx="50" cy="50" r="8" fill={accent} />
         </g>
       )}
+
+      {badge?.trim() && (
+        <g transform="translate(8, 8)" pointerEvents="none">
+          <circle cx="11" cy="11" r="11" fill={f.rim} stroke="#11151C" strokeWidth="2" />
+          <text
+            x="11"
+            y="14.5"
+            textAnchor="middle"
+            fill="#FFFFFF"
+            fontSize={badge.trim().length >= 3 ? '7.5' : '9'}
+            fontWeight="800"
+            fontFamily="JetBrains Mono, monospace"
+          >
+            {badge.trim().slice(0, 3).toUpperCase()}
+          </text>
+        </g>
+      )}
     </g>
   );
 };
@@ -338,7 +389,7 @@ export const ChessTokenSvg: React.FC<ChessTokenSvgProps> = ({
   showAura = true,
 }) => {
   const s = size / 100;
-  const f = getFactionStyle(token.faction);
+  const f = getFactionStyle(token.faction, token.customColor);
   const auraRadius = token.auraFt > 0 ? (token.auraFt / 5 + 0.5) * 100 : 0;
 
   return (
@@ -376,8 +427,37 @@ export const ChessTokenSvg: React.FC<ChessTokenSvgProps> = ({
       {/* Rotatable piece body with directional facing notch */}
       <g transform={`rotate(${token.facingDeg}, 50, 50)`}>
         <polygon points="50,4 43,14 57,14" fill={f.rim} stroke="#0F172A" strokeWidth="1.5" />
-        <ChessSilhouetteGlyph rank={token.rank} faction={token.faction} />
+        <ChessSilhouetteGlyph
+          rank={token.rank}
+          faction={token.faction}
+          customColor={token.customColor}
+        />
       </g>
+
+      {/* Unique Party Crest / Initials Medallion (stays upright regardless of facing) */}
+      {token.badge?.trim() && (
+        <g transform="translate(8, 8)" pointerEvents="none">
+          <circle
+            cx="11"
+            cy="11"
+            r="11"
+            fill={f.rim}
+            stroke="#11151C"
+            strokeWidth="2"
+          />
+          <text
+            x="11"
+            y="14.5"
+            textAnchor="middle"
+            fill="#FFFFFF"
+            fontSize={token.badge.trim().length >= 3 ? '7.5' : '9'}
+            fontWeight="800"
+            fontFamily="JetBrains Mono, monospace"
+          >
+            {token.badge.trim().slice(0, 3).toUpperCase()}
+          </text>
+        </g>
+      )}
 
       {/* Bloodied indicator corner badge */}
       {token.bloodied && (
